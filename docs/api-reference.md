@@ -104,7 +104,7 @@ All paths below are relative to `/admin/v1`, except the API docs.
 | PUT | `/roles/{id}/menus` | S7 | 200 | `ROLE_MENUS_UPDATED` | — |
 | GET | `/roles/{id}/permissions` | S11 | 200 | — | — |
 | PUT | `/roles/{id}/permissions` | S11 | 200 | `ROLE_PERMISSIONS_UPDATED` | Gateway sync |
-| POST | `/roles/{id}/sync` | S11 | 200 | — | Gateway sync |
+| POST | `/roles/{id}/sync` | S11 | 204 | — | Gateway sync |
 | GET | `/menus` | S5 | 200 | — | — |
 | POST | `/menus` | S5 | 201 | `MENU_CREATED` | — |
 | PUT | `/menus/{id}` | S5 | 200 | `MENU_UPDATED` | — |
@@ -643,6 +643,9 @@ Role → permission is a hard control: what the gateway lets through (B-42).
 }
 ```
 
+Only the rows named after the role, oldest first (by `id`), which is the order they were saved in.
+Rows of other permission sets are never shown. Works for system roles too.
+
 | Status | Code | When |
 |--------|------|------|
 | 404 | `ROLE_NOT_FOUND` | Unknown role |
@@ -664,38 +667,57 @@ Replace the role's permissions, then sync to the gateway (B-42, S11).
 
 | Field | Rule |
 |-------|------|
-| `httpMethod` | One of `GET`, `POST`, `PUT`, `PATCH`, `DELETE` |
-| `uriPattern` | Starts with `/`, max 512 characters; Ant-style pattern as the gateway matches it |
-| `description`, `resourceCategory` | Optional |
+| `permissions` | Required; `{}`, `null` or a `null` row → 400. An empty list passes the body check and is refused at step 4 |
+| `httpMethod` | Trimmed and upper-cased first (`" get "` → `GET`), then one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE` |
+| `uriPattern` | Ends trimmed first, then not blank, starts with `/`, max 512 characters; Ant-style pattern as the gateway matches it |
+| `description` | Optional, no length limit (`TEXT`); blank = none |
+| `resourceCategory` | Optional, max 255; blank = none |
 | `permissionName` | Ignored if sent — rows are always stored under the role's own name (D11) |
 
-Duplicate (method, uriPattern) pairs are saved once.
+The same (method, uriPattern) sent more than once is saved once; the first one in the list is kept
+(its description and category win).
 
-**Check order** (nothing written until step 6):
+**Check order** (first failure stops; nothing written before step 7):
 
 ```
-1. Role exists?                                  no  → 404 ROLE_NOT_FOUND
-2. System role?                                  yes → 409 SYSTEM_ROLE_IMMUTABLE
-3. Body valid (method, uriPattern)?              no  → 400 VALIDATION_ERROR
-4. List empty?                                   yes → 400 VALIDATION_ERROR                 (D4)
-5. No row matching GET /admin/v1/me/menus?       yes → 400 VALIDATION_ERROR, D6 message     (D6)
-6. One transaction: delete rows WHERE permission_name = role name, insert the new rows
-   with permission_name = role name, audit ROLE_PERMISSIONS_UPDATED                         (D11)
-7. Gateway sync → 200, or 502 "Permissions saved. <cause> Retry with POST /admin/v1/roles/{id}/sync."
+1. Body valid? (checked before the service runs)  no  → 400 VALIDATION_ERROR
+2. Role exists? The role row is locked until the commit, so a second save
+   of the same role (e.g. a double click) waits and then sees the saved rows   no  → 404 ROLE_NOT_FOUND
+3. System role?                                   yes → 409 SYSTEM_ROLE_IMMUTABLE (even with [])
+4. List empty?                                    yes → 400 VALIDATION_ERROR                 (D4)
+5. No GET row matching /admin/v1/me/menus?        yes → 400 VALIDATION_ERROR, D6 message     (D6)
+6. Same list as now?                              yes → 200 with the current rows; no write, no audit, no sync
+7. One transaction: delete rows WHERE permission_name = role name, insert the new rows in the
+   order sent with permission_name = role name, audit ROLE_PERMISSIONS_UPDATED → commit    (D11)
+8. After the commit: gateway sync → 200, or 502 "Permissions saved. <cause> Retry with POST /admin/v1/roles/<id>/sync."
 ```
 
 Step 5 uses Ant-style matching (`AntPathMatcher`), like the gateway: `/admin/v1/me/menus`,
-`/admin/v1/me/*` and `/admin/v1/**` all count. Rows of other permission sets (e.g.
-`COLLECTOR_EVENTS_WRITE`) are never touched. Same list as now → 200, no write, no audit, no sync
-(use `/sync` to retry a sync).
+`/admin/v1/me/*` and `/admin/v1/**` all count; `POST /admin/v1/me/menus` does not. "Same list"
+(step 6) compares method, uriPattern, description and resourceCategory after cleaning, in any
+order; a change to a description alone is saved, audited and synced. Use `/sync` to retry a sync.
+Rows of other permission sets (e.g. `COLLECTOR_EVENTS_WRITE`) are never touched. The sync runs
+only after the commit: the gateway reads the table over its own connection.
+
+**Response 200** — the rows as now stored, the same shape as `GET`; after a save they have new ids,
+in the order sent:
+
+```json
+{
+  "data": [
+    { "id": 51, "httpMethod": "GET", "uriPattern": "/admin/v1/me/menus", "description": "Load sidebar", "resourceCategory": null },
+    { "id": 52, "httpMethod": "GET", "uriPattern": "/admin/v1/users", "description": null, "resourceCategory": null }
+  ]
+}
+```
 
 | Status | Code | When |
 |--------|------|------|
-| 200 | — | Saved and synced. Body confirmed in S11 |
-| 400 | `VALIDATION_ERROR` | Bad method or pattern; empty list; `/me/menus` row missing |
+| 200 | — | Saved and synced, or the same list as now (nothing written) |
+| 400 | `VALIDATION_ERROR` | Missing list or `null` row; bad method or pattern; value too long; empty list; `/me/menus` row missing |
 | 404 | `ROLE_NOT_FOUND` | Unknown role |
 | 409 | `SYSTEM_ROLE_IMMUTABLE` | System role |
-| 502 | `KEYCLOAK_SYNC_FAILED` | Saved, but sync failed — rows and audit stay; retry with `/sync` |
+| 502 | `KEYCLOAK_SYNC_FAILED` | Saved, but sync failed — rows and audit stay; retry with `/sync` (the real id is in the message) |
 
 #### POST /roles/{id}/sync
 
@@ -705,9 +727,9 @@ role's.
 
 | Status | Code | When |
 |--------|------|------|
-| 200 | — | Sync OK. Body confirmed in S11 |
-| 404 | `ROLE_NOT_FOUND` | Unknown role |
-| 502 | `KEYCLOAK_SYNC_FAILED` | `Sync failed. <cause> Retry with POST /admin/v1/roles/{id}/sync.` |
+| 204 | — | Sync OK. No body |
+| 404 | `ROLE_NOT_FOUND` | Unknown role; the gateway is not called |
+| 502 | `KEYCLOAK_SYNC_FAILED` | `Sync failed. <cause> Retry with POST /admin/v1/roles/<id>/sync.` (the real id) |
 
 ---
 
@@ -832,7 +854,18 @@ curl -s -X PUT http://localhost:8085/admin/v1/roles/a91f…/permissions \
       ]}'
 ```
 
-**200 OK** when the sync succeeds. Leaving out the `/me/menus` row instead:
+**200 OK** when the sync succeeds, with the saved rows (new ids, in the order sent):
+
+```json
+{
+  "data": [
+    { "id": 51, "httpMethod": "GET", "uriPattern": "/admin/v1/me/menus", "description": null, "resourceCategory": null },
+    { "id": 52, "httpMethod": "GET", "uriPattern": "/admin/v1/users", "description": null, "resourceCategory": null }
+  ]
+}
+```
+
+Leaving out the `/me/menus` row instead:
 
 ```json
 {
@@ -942,6 +975,8 @@ exception text, SQL, stack trace, host or class name is ever put in `message`.
 | 405 `METHOD_NOT_ALLOWED` | `Method DELETE is not allowed for this URL.` |
 | 415 `UNSUPPORTED_MEDIA_TYPE` | `Content-Type text/plain is not supported. Send JSON (Content-Type: application/json).` (type/subtype only; no `Content-Type` counts as `application/octet-stream`) |
 | Any other 4xx Spring raises itself (e.g. 406 when `Accept` asks for XML) | Keeps that status, code `VALIDATION_ERROR`: `The request could not be processed (HTTP 406).` No reference id, no ERROR log. With `Accept: application/xml` the body is empty, since only JSON can be sent |
+| Empty permission list (D4) | `A role needs at least one permission: GET /admin/v1/me/menus, so its users can load their sidebar. Nothing was changed.` |
+| A bad permission row | Bean validation, with the row's position — e.g. `Invalid request: permissions[1].httpMethod must be one of GET, POST, PUT, PATCH, DELETE; permissions[1].uriPattern must start with /.`, `Invalid request: permissions must not be null.`, `Invalid request: permissions[0] must not be null.` |
 | Permissions without `/me/menus` (D6) | `Every role must keep GET /admin/v1/me/menus, or its users cannot load their sidebar. Add it back to the list and save again. Nothing was changed.` |
 | Role rename (D9) | `Role name cannot be changed (it is used in Keycloak and the gateway). Only displayName and description can be edited. To use a different name, create a new role. Nothing was changed.` |
 | Name used by a gateway permission set (D11, 409) | `This name is already used by an existing permission set in the gateway. Choose another name.` |

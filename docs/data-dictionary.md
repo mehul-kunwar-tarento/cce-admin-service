@@ -268,10 +268,10 @@ Patients is its own top-level NAV, as B-02 requires. All 12 are `is_active = tru
 |-------|------------------|--------|
 | User `status` | `ACTIVE`, `INACTIVE`, `LOCKED`. INACTIVE and LOCKED both disable the Keycloak account; only the label differs | B-34, S10 rule a |
 | Menu `type` | `NAV` (sidebar item), `DETAIL` (drill-down under a NAV) | B-02 |
-| Permission `httpMethod` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE` | S11 rule a |
+| Permission `httpMethod` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`; a sent value is trimmed and upper-cased first | S11 rule a |
 | Role `name` | `^[A-Z][A-Z0-9_]*$`, max 100 | S2 |
 | Menu `key` | `^[a-z][a-z0-9-]*$` | S5 rule e |
-| Permission `uriPattern` | Starts with `/`, max 512, Ant-style | S11 rule a |
+| Permission `uriPattern` | Starts with `/`, max 512, Ant-style; a sent value has its ends trimmed first | S11 rule a |
 
 ## 4. Request Models
 
@@ -334,13 +334,15 @@ Cleaning uses the same helper as `CreateUserRequest`.
 
 | Field | Type | Required | Rule |
 |-------|------|----------|------|
-| `permissions` | List\<PermissionRow\> | Yes | Not empty; must contain a `GET` row matching `/admin/v1/me/menus` (D4, D6) |
-| `permissions[].httpMethod` | String | Yes | §3 |
-| `permissions[].uriPattern` | String | Yes | §3 |
-| `permissions[].description` | String | No | |
-| `permissions[].resourceCategory` | String | No | |
+| `permissions` | List\<PermissionRow\> | Yes | `null` or a `null` row → 400. Then, in the service: not empty, and must contain a `GET` row matching `/admin/v1/me/menus` (D4, D6) |
+| `permissions[].httpMethod` | String | Yes | Trimmed and upper-cased, then §3 |
+| `permissions[].uriPattern` | String | Yes | Ends trimmed, then not blank, §3 |
+| `permissions[].description` | String | No | No length limit (`TEXT`); blank = `null` |
+| `permissions[].resourceCategory` | String | No | Max 255; blank = `null` |
 
-A `permissionName` in a row is ignored; rows are stored under the role's own name (D11).
+The cleaning runs while the row is read (in `PermissionRow`'s constructor), so every check and
+comparison sees the cleaned value. A `permissionName` in a row is ignored; rows are stored under
+the role's own name (D11). The same (method, uriPattern) twice is saved once, the first kept.
 
 ### 4.7 MenuRequest — `POST /menus`, `PUT /menus/{id}` (S5)
 
@@ -417,7 +419,7 @@ do **not** use these token roles; they read `user_roles` (S12).
 | `MenuResponse` | `id`, `key`, `label`, `path`, `icon`, `type`, `parentId`, `sortOrder`, `isActive`, `children` (List\<MenuResponse\>; `[]` for a DETAIL and in the `POST`/`PUT` reply) | S5 |
 | `RoleMenuItem` | `id`, `key`, `label`, `type`, `parentId` (one item of `GET /roles/{id}/menus` and of `RoleMenusResponse.menus`) | S7 |
 | `RoleMenusResponse` | `menus` (List\<RoleMenuItem\>, sidebar order: `sortOrder`, then `key`), `warnings` (List\<String\>, one per DETAIL without its NAV parent) | S7 |
-| `PermissionRow` | `id` (Long), `httpMethod`, `uriPattern`, `description`, `resourceCategory` | S11 |
+| `PermissionSnapshot` | `id` (Long), `httpMethod`, `uriPattern`, `description`, `resourceCategory`; one row of `GET` / `PUT /roles/{id}/permissions` (oldest first), also the row in audit before/after (`PermissionRow` is the request row, §4.6) | S6, S11 |
 | `MeResponse` | `id`, `username`, `email`, `firstName`, `lastName`, `roles` (sorted names), `facilityScope` | S12 rule a |
 | `MenuNode` | `id`, `key`, `label`, `path`, `icon`, `type`, `children` | S12 rule d |
 
@@ -586,7 +588,7 @@ Realm roles themselves are created and deleted by the gateway's sync, never by t
 | `ROLE_UPDATED` | `PUT /roles/{id}` (S6); not written when nothing changed | the role (as above) | the role (as above) |
 | `ROLE_DELETED` | `DELETE /roles/{id}` (S6) | `{role, menus: [menu keys, A–Z], permissions: [its rows]}` | null |
 | `ROLE_MENUS_UPDATED` | `PUT /roles/{id}/menus` (S7); not written when nothing changed | `{menus: [menu keys, A–Z]}` | `{menus: [menu keys, A–Z]}` |
-| `ROLE_PERMISSIONS_UPDATED` | `PUT /roles/{id}/permissions` (S11) | the rows | the rows (shows what was added and removed) |
+| `ROLE_PERMISSIONS_UPDATED` | `PUT /roles/{id}/permissions` (S11); not written for the same list | `{permissions: [rows]}` (`RolePermissionsSnapshot`); a row = `id`, `httpMethod`, `uriPattern`, `description`, `resourceCategory`, sorted by `uriPattern`, then `httpMethod` | the same shape after the save; row ids are new on every save, so compare by method and path to see what was added and removed |
 | `USER_CREATED` | `POST /users` (S8) | null | `id`, `keycloakId`, `username`, `email`, `firstName`, `lastName`, `status` (`ACTIVE`), `facilityScope`, `roles` (names A–Z) — the `BOOTSTRAP_ADMIN_LINKED` shape plus `id` and `facilityScope` (`UserSnapshot`) |
 | `USER_UPDATED` | `PUT /users/{id}` (S9); not written when nothing changed | `{firstName, lastName, email, facilityScope}` (`ProfileSnapshot`) | the same fields after the edit |
 | `USER_ACTIVATED` | `PATCH …/status` (S10) | `{status}` (`StatusSnapshot`) | `{status: "ACTIVE"}` |
