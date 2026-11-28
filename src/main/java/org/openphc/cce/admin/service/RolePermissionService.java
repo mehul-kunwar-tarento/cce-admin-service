@@ -82,7 +82,9 @@ public class RolePermissionService {
 
 	/** The checks, then the new rows and their audit row. Writes nothing when the list is the same as now. */
 	private Saved replaceRows(UUID roleId, List<PermissionRow> sent) {
-		Optional<Role> found = roleRepository.findById(roleId);
+		// Locked: a second save of the same role (e.g. a double click) waits here until this one commits,
+		// then sees the saved rows
+		Optional<Role> found = roleRepository.findLockedById(roleId);
 		if (found.isEmpty()) {
 			throw RoleService.notFound(roleId);
 		}
