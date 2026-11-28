@@ -2,10 +2,14 @@ package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -24,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.audit.AuditAction;
 import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.GatewaySyncClient;
+import org.openphc.cce.admin.client.GatewaySyncException;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -416,6 +421,61 @@ class RolePermissionControllerTest {
 				"Invalid request: permissions[0] must not be null.");
 	}
 
+	// ---- POST /roles/{id}/sync ----
+
+	@Test
+	void syncIs204AndWritesNothing() throws Exception {
+		UUID id = insertRole("NURSE");
+		insertPermission("NURSE", "GET", "/admin/v1/me/menus", null, null);
+
+		syncRole(id.toString())
+				.andExpect(status().isNoContent())
+				.andExpect(content().string(""));
+		sendPendingWrites();
+
+		verify(gatewaySyncClient, times(1)).sync(id);
+		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
+	}
+
+	@Test
+	void systemRoleCanBeSynced() throws Exception {
+		syncRole(superAdminId().toString()).andExpect(status().isNoContent());
+
+		verify(gatewaySyncClient, times(1)).sync(superAdminId());
+	}
+
+	@Test
+	void unknownRoleIs404AndNotSynced() throws Exception {
+		syncRole("00000000-0000-0000-0000-000000000001")
+				.andExpect(status().isNotFound())
+				.andExpect(content().json(errorJson("ROLE_NOT_FOUND",
+						"No role with id 00000000-0000-0000-0000-000000000001."), JsonCompareMode.STRICT));
+
+		verify(gatewaySyncClient, never()).sync(any(UUID.class));
+	}
+
+	@Test
+	void failedSyncIs502() throws Exception {
+		UUID id = insertRole("NURSE");
+		List<String> reasons = new ArrayList<>();
+		reasons.add("Gateway reloaded its rules, but Keycloak role sync failed for: NURSE.");
+		reasons.add("Gateway sync error: Keycloak is down.");
+		reasons.add("Gateway not reachable at http://test-gateway.");
+		reasons.add("Gateway did not answer within 10s.");
+
+		for (String reason : reasons) {
+			doThrow(new GatewaySyncException(reason)).when(gatewaySyncClient).sync(any(UUID.class));
+
+			syncRole(id.toString())
+					.andExpect(status().isBadGateway())
+					.andExpect(content().json(errorJson("KEYCLOAK_SYNC_FAILED", "Sync failed. " + reason
+							+ " Retry with POST /admin/v1/roles/" + id + "/sync."), JsonCompareMode.STRICT));
+		}
+		sendPendingWrites();
+
+		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
+	}
+
 	// ---- helpers ----
 
 	private ResultActions getPermissions(String roleId) throws Exception {
@@ -428,6 +488,11 @@ class RolePermissionControllerTest {
 				.header("Authorization", "Bearer " + tokens.forUser("kc-admin"))
 				.contentType(MediaType.APPLICATION_JSON)
 				.content(body));
+	}
+
+	private ResultActions syncRole(String roleId) throws Exception {
+		return mockMvc.perform(post("/admin/v1/roles/" + roleId + "/sync")
+				.header("Authorization", "Bearer " + tokens.forUser("kc-admin")));
 	}
 
 	/** The given error, no audit row and no gateway call. */

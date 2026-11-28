@@ -80,6 +80,24 @@ public class RolePermissionService {
 		return saved.rows();
 	}
 
+	/**
+	 * Asks the gateway to sync again, e.g. after a failed save. Nothing in this service changes, so there is no
+	 * audit row; system roles can be synced too, as the gateway always syncs every role. Not in a transaction:
+	 * no database connection is held while the gateway is called.
+	 */
+	public void sync(UUID roleId) {
+		// An unknown id never starts a sync
+		if (!roleRepository.existsById(roleId)) {
+			throw RoleService.notFound(roleId);
+		}
+		try {
+			gatewaySyncClient.sync(roleId);
+		} catch (GatewaySyncException e) {
+			throw new ApiException(HttpStatus.BAD_GATEWAY, ErrorCode.KEYCLOAK_SYNC_FAILED,
+					"Sync failed. " + e.getMessage() + " Retry with POST /admin/v1/roles/" + roleId + "/sync.");
+		}
+	}
+
 	/** The checks, then the new rows and their audit row. Writes nothing when the list is the same as now. */
 	private Saved replaceRows(UUID roleId, List<PermissionRow> sent) {
 		// Locked: a second save of the same role (e.g. a double click) waits here until this one commits,
