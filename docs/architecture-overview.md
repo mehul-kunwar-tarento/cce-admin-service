@@ -264,7 +264,7 @@ org/openphc/cce/admin/
 │   ├── UserRolesService.java                      #   Row lock, diff, assign then remove, half done → USER_ROLES_UPDATE_FAILED with the step (S10)
 │   ├── PasswordResetService.java                  #   ACTIVE only, Keycloak execute-actions email, audit (S10)
 │   ├── RoleFinder.java                            #   Roles by id, each once, unknown ids named (S8 create, S10 roles)
-│   ├── RolePermissionService.java                 #   (S11)
+│   ├── RolePermissionService.java                 #   Locks the role, checks, replaces the rows + audit, commit, then gateway sync; /sync (S11)
 │   └── MeService.java                             #   (S12)
 │
 └── dto/                                           # Request / response DTOs, and what audit rows store
@@ -280,7 +280,8 @@ org/openphc/cce/admin/
     ├── ProfileSnapshot                            #   Audit before/after of USER_UPDATED: {firstName, lastName, email, facilityScope} (S9)
     ├── UserStatusRequest, UserRolesRequest        #   (S10)
     ├── StatusSnapshot, RolesSnapshot, PasswordResetSnapshot  # Audit of status {status}, roles {roles A–Z}, reset {email, actions} (S10)
-    ├── PermissionRow, RolePermissionsRequest      #   (S11)
+    ├── PermissionRow, RolePermissionsRequest      #   (S11); the row cleans method, pattern and notes; replies use PermissionSnapshot
+    ├── RolePermissionsSnapshot                    #   Audit before/after of a role's permissions: {permissions: rows by path, method} (S11)
     └── MeResponse, MenuNode                       #   (S12)
 ```
 

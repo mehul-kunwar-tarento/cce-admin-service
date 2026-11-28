@@ -381,25 +381,26 @@ so the role can be given to a user straight away (D4; PRD §9 "Ordering").
 
 ## 9. Save a Role's Permissions
 
-`PUT /admin/v1/roles/{id}/permissions` (S11). Nothing is written before step 6.
+`PUT /admin/v1/roles/{id}/permissions` (S11). Nothing is written before step 7.
 
 ```mermaid
 flowchart TD
-    A["PUT /roles/{id}/permissions"] --> S1{"1. Role exists?"}
-    S1 -->|No| E404["404 ROLE_NOT_FOUND"]
-    S1 -->|Yes| S2{"2. System role?"}
-    S2 -->|Yes| E409["409 SYSTEM_ROLE_IMMUTABLE"]
-    S2 -->|No| S3{"3. Every row valid?<br/>method in GET/POST/PUT/PATCH/DELETE,<br/>uriPattern starts with /, ≤ 512"}
-    S3 -->|No| E400A["400 VALIDATION_ERROR"]
-    S3 -->|Yes| S4{"4. List empty?"}
+    A["PUT /roles/{id}/permissions"] --> C["Cleaning: method trimmed + upper-cased,<br/>pattern ends trimmed, blank notes = none"]
+    C --> S1{"1. Body valid?<br/>list and rows present, method in GET/POST/PUT/PATCH/DELETE,<br/>uriPattern starts with / and ≤ 512, category ≤ 255"}
+    S1 -->|No| E400A["400 VALIDATION_ERROR"]
+    S1 -->|Yes| S2{"2. Role exists?<br/>(row locked until commit)"}
+    S2 -->|No| E404["404 ROLE_NOT_FOUND"]
+    S2 -->|Yes| S3{"3. System role?"}
+    S3 -->|Yes| E409["409 SYSTEM_ROLE_IMMUTABLE"]
+    S3 -->|No| S4{"4. List empty?"}
     S4 -->|Yes| E400B["400 VALIDATION_ERROR (D4)"]
     S4 -->|No| S5{"5. A GET row matches<br/>/admin/v1/me/menus?<br/>(AntPathMatcher)"}
     S5 -->|No| E400C["400 VALIDATION_ERROR<br/>'Every role must keep GET /admin/v1/me/menus…'"]
-    S5 -->|Yes| SAME{"Same set as now?<br/>(duplicates counted once)"}
-    SAME -->|Yes| NOOP["200 — no write, no audit, no sync"]
-    SAME -->|No| W["6. One transaction:<br/>DELETE rows WHERE permission_name = role.name<br/>INSERT new rows with permission_name = role.name<br/>audit ROLE_PERMISSIONS_UPDATED"]
-    W --> SY{"7. Gateway sync OK?"}
-    SY -->|Yes| OK["200"]
+    S5 -->|Yes| SAME{"6. Same list as now?<br/>(repeats: first kept; all 4 fields; any order)"}
+    SAME -->|Yes| NOOP["200 + current rows — no write, no audit, no sync"]
+    SAME -->|No| W["7. One transaction:<br/>DELETE rows WHERE permission_name = role.name<br/>INSERT new rows in the order sent, permission_name = role.name<br/>audit ROLE_PERMISSIONS_UPDATED<br/>COMMIT"]
+    W --> SY{"8. Gateway sync OK?"}
+    SY -->|Yes| OK["200 + saved rows"]
     SY -->|No| E502["502 KEYCLOAK_SYNC_FAILED<br/>'Permissions saved. {cause} Retry with POST …/sync.'"]
 
     style OK fill:#e8f5e9
