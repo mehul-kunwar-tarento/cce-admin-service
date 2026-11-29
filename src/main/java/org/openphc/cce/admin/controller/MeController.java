@@ -1,9 +1,11 @@
 package org.openphc.cce.admin.controller;
 
+import java.util.List;
 import java.util.UUID;
 
 import org.openphc.cce.admin.api.ApiResponse;
 import org.openphc.cce.admin.dto.MeResponse;
+import org.openphc.cce.admin.dto.MenuNode;
 import org.openphc.cce.admin.security.CurrentUser;
 import org.openphc.cce.admin.service.MeService;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,5 +27,11 @@ public class MeController {
 	public ApiResponse<MeResponse> me(HttpServletRequest request) {
 		UUID callerId = CurrentUser.get(request).id();
 		return ApiResponse.of(meService.me(callerId));
+	}
+
+	@GetMapping("/admin/v1/me/menus")
+	public ApiResponse<List<MenuNode>> menus(HttpServletRequest request) {
+		UUID callerId = CurrentUser.get(request).id();
+		return ApiResponse.of(meService.menus(callerId));
 	}
 }

@@ -25,4 +25,10 @@ public interface RoleMenuRepository extends JpaRepository<RoleMenu, RoleMenuId> 
 	@Query("SELECT m FROM Menu m, RoleMenu rm WHERE rm.menuId = m.id AND rm.roleId = :roleId"
 			+ " ORDER BY m.sortOrder, m.key")
 	List<Menu> findMenusOfRole(@Param("roleId") UUID roleId);
+
+	/** The menus any of this user's roles has, each once, in sidebar order: sortOrder, then key. */
+	// DISTINCT says it here, rather than relying on Hibernate quietly dropping repeated rows
+	@Query("SELECT DISTINCT m FROM Menu m, RoleMenu rm, UserRole ur WHERE rm.menuId = m.id AND rm.roleId = ur.roleId"
+			+ " AND ur.userId = :userId ORDER BY m.sortOrder, m.key")
+	List<Menu> findMenusOfUser(@Param("userId") UUID userId);
 }

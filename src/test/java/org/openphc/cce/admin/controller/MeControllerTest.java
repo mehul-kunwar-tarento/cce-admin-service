@@ -139,14 +139,163 @@ class MeControllerTest {
 		UUID aliceId = insertUser("kc-alice", "alice", null);
 		giveRole(aliceId, insertRole("NURSE"));
 
+		linkMenu(roleId("NURSE"), "dashboard");
+
 		getMe("kc-alice").andExpect(status().isOk());
+		getMenus("kc-alice").andExpect(status().isOk()).andExpect(jsonPath("$.data[*].key").value(contains("dashboard")));
 
 		entityManager.flush();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
 		verifyNoInteractions(keycloakClient, gatewaySyncClient);
 	}
 
+	// ---- GET /me/menus ----
+
+	@Test
+	void unionOfRolesEachOnceInSidebarOrder() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID roleA = insertRole("ROLE_A");
+		UUID roleB = insertRole("ROLE_B");
+		linkMenu(roleA, "dashboard");
+		linkMenu(roleA, "compliance");
+		linkMenu(roleB, "exports");
+		linkMenu(roleB, "compliance");
+		giveRole(aliceId, roleA);
+		giveRole(aliceId, roleB);
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data[*].key").value(contains("dashboard", "compliance", "exports")));
+	}
+
+	@Test
+	void sameSortOrderIsOrderedByKey() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID role = insertRole("NURSE");
+		// Five tied NAVs and four tied DETAILs, each made and linked Z to A, so a missing tie-break shows
+		String[] navs = {"zz-e", "zz-d", "zz-c", "zz-b", "zz-a"};
+		for (String nav : navs) {
+			insertNav(nav, 500);
+			linkMenu(role, nav);
+		}
+		String[] details = {"zz-detail-d", "zz-detail-c", "zz-detail-b", "zz-detail-a"};
+		for (String detail : details) {
+			insertDetail(detail, "zz-a", 501);
+			linkMenu(role, detail);
+		}
+		giveRole(aliceId, role);
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data[*].key").value(contains("zz-a", "zz-b", "zz-c", "zz-d", "zz-e")))
+				.andExpect(jsonPath("$.data[0].children[*].key").value(
+						contains("zz-detail-a", "zz-detail-b", "zz-detail-c", "zz-detail-d")));
+	}
+
+	@Test
+	void detailIsNestedUnderItsNav() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID role = insertRole("NURSE");
+		linkMenu(role, "protocol-detail");
+		linkMenu(role, "compliance");
+		giveRole(aliceId, role);
+
+		Map<String, Object> detail = new HashMap<>();
+		detail.put("id", menuId("protocol-detail").toString());
+		detail.put("key", "protocol-detail");
+		detail.put("label", "Protocol analytics");
+		detail.put("path", "/compliance/protocols/:id");
+		detail.put("icon", null);
+		detail.put("type", "DETAIL");
+		detail.put("children", List.of());
+		Map<String, Object> nav = new HashMap<>();
+		nav.put("id", menuId("compliance").toString());
+		nav.put("key", "compliance");
+		nav.put("label", "Compliance");
+		nav.put("path", "/compliance");
+		nav.put("icon", "ClipboardDocumentCheckIcon");
+		nav.put("type", "NAV");
+		nav.put("children", List.of(detail));
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(content().json(objectMapper.writeValueAsString(Map.of("data", List.of(nav))),
+						JsonCompareMode.STRICT));
+	}
+
+	@Test
+	void detailWithoutItsParentIsHidden() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID role = insertRole("NURSE");
+		linkMenu(role, "dashboard");
+		linkMenu(role, "patient-detail");
+		giveRole(aliceId, role);
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data[*].key").value(contains("dashboard")))
+				.andExpect(jsonPath("$.data[0].children").isEmpty());
+	}
+
+	@Test
+	void inactiveMenuIsHidden() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID role = insertRole("NURSE");
+		linkMenu(role, "dashboard");
+		linkMenu(role, "exports");
+		giveRole(aliceId, role);
+		deactivate("dashboard");
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data[*].key").value(contains("exports")));
+	}
+
+	@Test
+	void inactiveNavHidesItsDetail() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID role = insertRole("NURSE");
+		linkMenu(role, "compliance");
+		linkMenu(role, "protocol-detail");
+		giveRole(aliceId, role);
+		deactivate("compliance");
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data").isEmpty());
+	}
+
+	@Test
+	void inactiveDetailUnderActiveNavIsHidden() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID role = insertRole("NURSE");
+		linkMenu(role, "compliance");
+		linkMenu(role, "protocol-detail");
+		giveRole(aliceId, role);
+		deactivate("protocol-detail");
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data[*].key").value(contains("compliance")))
+				.andExpect(jsonPath("$.data[0].children").isEmpty());
+	}
+
+	@Test
+	void rolesWithoutMenusGiveEmptyList() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		giveRole(aliceId, roleId("SUPER_ADMIN"));
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(content().json("{\"data\":[]}", JsonCompareMode.STRICT));
+	}
+
 	// ---- helpers ----
+
+	private ResultActions getMenus(String keycloakId) throws Exception {
+		return mockMvc.perform(get("/admin/v1/me/menus")
+				.header("Authorization", "Bearer " + tokens.forUser(keycloakId)));
+	}
 
 	private ResultActions getMe(String keycloakId) throws Exception {
 		return mockMvc.perform(get("/admin/v1/me").header("Authorization", "Bearer " + tokens.forUser(keycloakId)));
@@ -165,5 +314,32 @@ class MeControllerTest {
 
 	private void giveRole(UUID userId, UUID roleId) {
 		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", userId, roleId);
+	}
+
+	private UUID roleId(String name) {
+		return jdbc.queryForObject("SELECT id FROM roles WHERE name = ?", UUID.class, name);
+	}
+
+	private UUID menuId(String key) {
+		return jdbc.queryForObject("SELECT id FROM menus WHERE key = ?", UUID.class, key);
+	}
+
+	private void linkMenu(UUID roleId, String menuKey) {
+		jdbc.update("INSERT INTO role_menus (role_id, menu_id) SELECT ?, id FROM menus WHERE key = ?", roleId, menuKey);
+	}
+
+	private void insertNav(String key, int sortOrder) {
+		jdbc.update("INSERT INTO menus (key, label, path, type, sort_order) VALUES (?, ?, ?, 'NAV', ?)",
+				key, key, "/" + key, sortOrder);
+	}
+
+	private void insertDetail(String key, String parentKey, int sortOrder) {
+		jdbc.update("INSERT INTO menus (key, label, path, type, parent_id, sort_order)"
+				+ " SELECT ?, ?, ?, 'DETAIL', id, ? FROM menus WHERE key = ?",
+				key, key, "/" + key + "/:id", sortOrder, parentKey);
+	}
+
+	private void deactivate(String menuKey) {
+		jdbc.update("UPDATE menus SET is_active = false WHERE key = ?", menuKey);
 	}
 }
