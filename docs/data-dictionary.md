@@ -128,7 +128,8 @@ with R2DBC. Created only if missing; column widths copy the server seed
 `UNIQUE (permission_name, http_method, uri_pattern)` but the server seed doesn't; we follow the
 seed (D2 notes). Duplicates are prevented by the service (S11 rule b).
 
-Every role always has at least one row, `GET /admin/v1/me/menus` (D4, D6).
+Every role always has at least one row: a `GET` row that matches `/admin/v1/me/menus` (D6). A new role
+gets `GET /admin/v1/me/**`, which also covers `/admin/v1/me` (D4, S12).
 
 New environment: run the gateway seed before this service starts for the first time. The seed
 inserts fixed ids 1–15 and skips ids already taken, so after our V2 it would silently drop its own
@@ -250,7 +251,7 @@ Patients is its own top-level NAV, as B-02 requires. All 12 are `is_active = tru
 | `SUPER_ADMIN` | `DELETE` | `/admin/v1/**` | Delete admin resources | Admin |
 
 `id`, `created_at` and `updated_at` come from the table's defaults. The `GET` row also covers
-`GET /admin/v1/me/menus` (D6).
+`GET /admin/v1/me` and `GET /admin/v1/me/menus` (D6, S12).
 
 ### 2.4 Rows written at startup (not Flyway)
 
@@ -420,8 +421,8 @@ do **not** use these token roles; they read `user_roles` (S12).
 | `RoleMenuItem` | `id`, `key`, `label`, `type`, `parentId` (one item of `GET /roles/{id}/menus` and of `RoleMenusResponse.menus`) | S7 |
 | `RoleMenusResponse` | `menus` (List\<RoleMenuItem\>, sidebar order: `sortOrder`, then `key`), `warnings` (List\<String\>, one per DETAIL without its NAV parent) | S7 |
 | `PermissionSnapshot` | `id` (Long), `httpMethod`, `uriPattern`, `description`, `resourceCategory`; one row of `GET` / `PUT /roles/{id}/permissions` (oldest first), also the row in audit before/after (`PermissionRow` is the request row, §4.6) | S6, S11 |
-| `MeResponse` | `id`, `username`, `email`, `firstName`, `lastName`, `roles` (sorted names), `facilityScope` | S12 rule a |
-| `MenuNode` | `id`, `key`, `label`, `path`, `icon`, `type`, `children` | S12 rule d |
+| `MeResponse` | `id`, `username`, `email`, `firstName`, `lastName`, `roles` (names from `user_roles`, A→Z; `[]` if none), `facilityScope` | S12 rule a |
+| `MenuNode` | `id`, `key`, `label`, `path`, `icon`, `type`, `children` (List\<MenuNode\>, sidebar order; `[]` for a DETAIL); the item of `GET /me/menus` | S12 rule d |
 
 ## 7. Configuration Properties
 
@@ -584,7 +585,7 @@ Realm roles themselves are created and deleted by the gateway's sync, never by t
 | `MENU_CREATED` | `POST /menus` (S5) | null | the menu: `id`, `key`, `label`, `path`, `icon`, `type`, `parentId`, `sortOrder`, `isActive` |
 | `MENU_UPDATED` | `PUT /menus/{id}` (S5); not written when nothing changed | the menu (as above) | the menu (as above) |
 | `MENU_DELETED` | `DELETE /menus/{id}` (S5) | `{menu: <as above>, roleIds: [ids of the roles that had it, sorted]}` | null |
-| `ROLE_CREATED` | `POST /roles` (S6) | null | `{role: <the role>, permissions: [the GET /admin/v1/me/menus row]}`; the role = `id`, `name`, `displayName`, `description`, `isSystem`; a row = `id`, `httpMethod`, `uriPattern`, `description`, `resourceCategory` |
+| `ROLE_CREATED` | `POST /roles` (S6) | null | `{role: <the role>, permissions: [the GET /admin/v1/me/** row]}`; the role = `id`, `name`, `displayName`, `description`, `isSystem`; a row = `id`, `httpMethod`, `uriPattern`, `description`, `resourceCategory` |
 | `ROLE_UPDATED` | `PUT /roles/{id}` (S6); not written when nothing changed | the role (as above) | the role (as above) |
 | `ROLE_DELETED` | `DELETE /roles/{id}` (S6) | `{role, menus: [menu keys, A–Z], permissions: [its rows]}` | null |
 | `ROLE_MENUS_UPDATED` | `PUT /roles/{id}/menus` (S7); not written when nothing changed | `{menus: [menu keys, A–Z]}` | `{menus: [menu keys, A–Z]}` |

@@ -359,7 +359,7 @@ sequenceDiagram
 
     RS->>DB: BEGIN
     RS->>DB: INSERT roles (is_system = false)
-    RS->>DB: INSERT api_permissions (NAME, GET, /admin/v1/me/menus)
+    RS->>DB: INSERT api_permissions (NAME, GET, /admin/v1/me/**)
     RS->>DB: INSERT audit_log ROLE_CREATED
     RS->>DB: COMMIT
 
@@ -537,13 +537,10 @@ the admin is linked, their valid token gets 403 `FORBIDDEN` (B-12).
 
 ```mermaid
 flowchart TD
-    A["GET /me/menus"] --> R["Caller's roles from user_roles<br/>(DB, not the token)"]
-    R --> U["Union of role_menus across all roles<br/>each menu once"]
-    U --> I["Drop inactive menus"]
-    I --> P["Drop a DETAIL whose NAV parent<br/>is not in the result or is inactive"]
-    P --> N["Nest each DETAIL under its NAV<br/>in children"]
-    N --> S["Sort by sortOrder"]
-    S --> E{"Anything left?"}
+    A["GET /me/menus"] --> Q["One query: menus of any of the caller's roles<br/>user_roles → role_menus → menus (DB, not the token)<br/>DISTINCT, ORDER BY sortOrder, key"]
+    Q --> N["Pass 1: each active NAV → top-level list"]
+    N --> D["Pass 2: each active DETAIL → children of its NAV<br/>if that NAV is in the list; otherwise left out<br/>(parent not given, or inactive)"]
+    D --> E{"Anything left?"}
     E -->|Yes| OK["200 {data: [menu tree]}"]
     E -->|No| EMPTY["200 {data: []}<br/>(e.g. SUPER_ADMIN, or a new role<br/>with no menus yet) — not an error"]
 
@@ -551,5 +548,6 @@ flowchart TD
     style EMPTY fill:#fff3e0
 ```
 
-Roles come from the DB so a role change shows on the caller's next request with the same token,
-whichever claim path the token uses (S12, D13).
+Both passes walk the query's sorted list, so NAVs and each NAV's children come out in sidebar order
+(`sortOrder`, then `key`). Roles come from the DB so a role change shows on the caller's next request
+with the same token, whichever claim path the token uses (S12, D13).

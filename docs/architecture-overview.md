@@ -10,7 +10,8 @@ manages who may see and call what in CCE. It is responsible for:
    assigning or removing realm roles on them
 3. **Triggering** the gateway's permission sync, so every role exists as a Keycloak realm role and
    the gateway enforces the role's API permissions
-4. **Serving** `GET /admin/v1/me/menus`, the menu tree a console uses to build its sidebar
+4. **Serving** `GET /admin/v1/me` (the caller's profile, for a console header) and `GET /admin/v1/me/menus`,
+   the menu tree a console uses to build its sidebar
 5. **Recording** every change as one `audit_log` row, and every half-done change across Keycloak
    and the DB as an ERROR log plus a `*_FAILED` audit row
 
@@ -70,7 +71,7 @@ through gateway-service (PRD §9 "Network").
 | **Spring Boot Standard** | Spring Web MVC (blocking; low-traffic CRUD), Spring Data JPA, Flyway, `@RestControllerAdvice`, OAuth2 Resource Server |
 | **One Name, Three Systems** | `roles.name` = Keycloak realm role name = `api_permissions.permission_name`, so a role name never changes (D9, D11) |
 | **Gateway Owns `api_permissions`' Shape** | Created only `IF NOT EXISTS`, never altered; `id` is `BIGSERIAL` (D1, D2). Rows whose `permission_name` is not one of our roles are never read, changed or deleted (D11) |
-| **Every Role Keeps ≥ 1 Permission Row** | Each role always has `GET /admin/v1/me/menus`, so its realm role exists in Keycloak from creation and its users can load their sidebar (D4, D6) |
+| **Every Role Keeps ≥ 1 Permission Row** | Each role always has a `GET` row that opens `/admin/v1/me/menus` (new roles get `GET /admin/v1/me/**`, which also opens `/me`), so its realm role exists in Keycloak from creation and its users can load their header and sidebar (D4, D6) |
 | **No Cross-System Transaction** | Keycloak calls run inside the open DB transaction, so a Keycloak failure rolls the DB back. Half-done states → 502 + ERROR log + `*_FAILED` audit row in its own transaction. Only create user is undone; nothing is retried (D3, D8) |
 | **Defense in Depth** | The service validates the JWT itself and requires a local ACTIVE user, even behind the gateway. Which role may call which URL stays the gateway's job (B-10, B-12) |
 | **Full-Set Replace** | `PUT …/roles`, `…/menus`, `…/permissions` take the full new set; the service computes the diff. Same set as now = nothing written, no audit |
