@@ -40,9 +40,9 @@ evidence behind each one.
 | D1 | Resolved | `api_permissions.id` is `BIGSERIAL` (a number), not UUID, because the gateway reads it as a number. The other 6 tables use UUID |
 | D2 | Resolved | Our Flyway creates `api_permissions` only if it doesn't exist, in the shape the gateway and the server seed use, and never alters it |
 | D3 | Resolved | Gateway sync: only `200` + `success:true` is success. Anything else (206, 500, other status, refused, no reply in 10s) → 502 `KEYCLOAK_SYNC_FAILED`; the DB change is kept and the message says what was saved; retry with `POST /admin/v1/roles/{id}/sync`. Local gateway: `http://localhost:8095` |
-| D4 | Resolved | Every role always has at least one permission row. `POST /roles` adds `GET /admin/v1/me/menus` and syncs, so the role exists in Keycloak from the start; an empty permission list is rejected (400) |
+| D4 | Resolved | Every role always has at least one permission row. `POST /roles` adds `GET /admin/v1/me/**` (covers `/me` and `/me/menus`) and syncs, so the role exists in Keycloak from the start; an empty permission list is rejected (400) |
 | D5 | Resolved | First admin: Flyway seeds the `SUPER_ADMIN` role and its `/admin/v1/**` rows; at startup the service finds the user named in `BOOTSTRAP_ADMIN_USERNAME` in Keycloak and links it. If that fails it logs an ERROR and keeps running |
-| D6 | Resolved | Every role must keep a `GET` row matching `/admin/v1/me/menus`, or its users can't load their sidebar; saving permissions without it → 400 |
+| D6 | Resolved | Every role must keep a `GET` row matching `/admin/v1/me/menus`, or its users can't load their sidebar; saving permissions without it → 400. New roles get `GET /admin/v1/me/**`, which covers both `/me` and `/me/menus` |
 | D7 | Resolved | `last_login_at` is taken from the token's `auth_time` by the security filter when it is newer; it never blocks a request and writes no audit row |
 | D8 | Resolved | A change that succeeds in Keycloak but not in the DB (or the reverse) → 502, an ERROR log line and a `*_FAILED` audit row. Create user is undone once (the new Keycloak account is deleted); other cases are fixed by hand, with the DB as the source of truth |
 | D9 | Resolved | A role's name can never change. `PUT /roles/{id}` with the same name is fine, a different name → 400; a system role → 409 first |

@@ -144,7 +144,12 @@ has an **Authorize** button: paste a token once and "Try it out" sends it (S2a).
 
 Both endpoints read the caller's roles from `user_roles` in the DB, **not** from the token, so a
 role change shows on the caller's next request with the same token (S12). Neither writes an audit
-row or calls Keycloak.
+row or calls Keycloak or the gateway. The caller is the local user whose `keycloak_id` is the
+token's `sub`; an INACTIVE or LOCKED caller gets the S3 `403` before either endpoint runs.
+
+Through the gateway, a role needs a `GET` row for each: new roles get `GET /admin/v1/me/**`, which
+opens both (S6, S12). A role saved earlier with only `GET /admin/v1/me/menus` gets `403` from the
+gateway on `/me` until an admin adds `/admin/v1/me` or changes the row to `/admin/v1/me/**` (S11).
 
 #### GET /me
 
@@ -166,8 +171,10 @@ The caller's profile (B-20).
 }
 ```
 
-`roles` = role names, sorted. `email`, `firstName`, `lastName` are added to the PRD's shape so a
-console header can show a name (S12 rule a).
+`roles` = role names from `user_roles`, A→Z; `[]` if the user has none. `email`, `firstName`,
+`lastName` are added to the PRD's shape so a console header can show a name (S12 rule a). `status`
+and `lastLoginAt` are not returned: only an ACTIVE user gets here, and the security filter has just
+moved `lastLoginAt` to this login.
 
 #### GET /me/menus
 
@@ -177,10 +184,16 @@ The menu tree for the union of the caller's roles (B-21). A console builds its s
 |------|--------|
 | Union of the menus of all the caller's roles; each menu once | B-21 |
 | `DETAIL` items nested under their `NAV` parent in `children` | B-21 |
-| Sorted by `sortOrder` | B-21 |
+| Sorted by `sortOrder`, then `key`, both for the NAV list and inside each `children` | B-21, S12 rule e |
 | Inactive menus not returned; an inactive NAV hides its DETAIL children too | B-21, S12 rule c |
+| An inactive DETAIL under an active NAV is not returned; the NAV is, with `children: []` | S12 rule c |
 | A DETAIL is returned only if its parent NAV is also in the result | S12 rule b |
 | Roles with no menus (e.g. SUPER_ADMIN) → `200` with `data: []`; not an error | D6 |
+
+SUPER_ADMIN has no menus on purpose: the 12 menus are `cce-insights-ui` screens, and the admin
+console's sidebar is fixed in its own code (S2). SUPER_ADMIN is a system role, so its menus can't be
+changed (S7, 409). A super admin who also needs `cce-insights-ui` gets a second role with menus; the
+union then shows that role's menus.
 
 **Response 200:**
 
@@ -466,7 +479,7 @@ An `isSystem` field in the body is ignored; created roles are always `is_system 
 2. name already in roles?                                      yes → 409 DUPLICATE_ROLE_NAME
 3. name already a permission_name in api_permissions?          yes → 409 DUPLICATE_ROLE_NAME (D11 message)
 4. One transaction: role + default permission row
-   (<NAME>, GET, /admin/v1/me/menus) + audit ROLE_CREATED                                   (D4, D6)
+   (<NAME>, GET, /admin/v1/me/**) + audit ROLE_CREATED                              (D4, D6, S12)
    (another request created the name in between → uk_roles_name → 409, nothing saved)
 5. Commit, then gateway sync → realm role <NAME> created in Keycloak
                                                                fails → 502, role stays saved (D3)
@@ -635,7 +648,7 @@ Role → permission is a hard control: what the gateway lets through (B-42).
     {
       "id": 41,
       "httpMethod": "GET",
-      "uriPattern": "/admin/v1/me/menus",
+      "uriPattern": "/admin/v1/me/**",
       "description": null,
       "resourceCategory": null
     }
@@ -814,8 +827,8 @@ TOKEN=$(./local/get-token.sh)          # superadmin, valid 5 minutes (developer-
 curl -s http://localhost:8085/admin/v1/me/menus -H "Authorization: Bearer $TOKEN"
 ```
 
-SUPER_ADMIN has no menus (S2), so its answer is `{"data": []}` — expected, not an error (D6). For a
-user whose roles have menus, see §3.2.
+SUPER_ADMIN has no menus (S2: the admin console's sidebar is fixed), so its answer is `{"data": []}`
+— expected, not an error (D6). For a user whose roles have menus, see §3.2.
 
 ### 4.2 Create a role
 
@@ -826,7 +839,7 @@ curl -s -X POST http://localhost:8085/admin/v1/roles \
   -d '{"name": "FACILITY_ADMIN", "displayName": "Facility admin", "description": "Runs one facility"}'
 ```
 
-**201 Created.** The role has one permission row, `GET /admin/v1/me/menus`, and the realm role
+**201 Created.** The role has one permission row, `GET /admin/v1/me/**` (opens `/me` and `/me/menus`), and the realm role
 `FACILITY_ADMIN` exists in Keycloak.
 
 **Gateway not running** (normal locally without the gateway):
