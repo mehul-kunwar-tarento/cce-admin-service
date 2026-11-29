@@ -44,9 +44,10 @@ import jakarta.persistence.EntityManager;
 public class RoleService {
 
 	private static final String ENTITY_TYPE = "ROLE";
-	// The row every role needs so its users can load their sidebar; it also makes the gateway create the role
-	private static final String SIDEBAR_METHOD = "GET";
-	private static final String SIDEBAR_PATH = "/admin/v1/me/menus";
+	// The row every role needs so its users can load their header (/me) and sidebar (/me/menus); it also
+	// makes the gateway create the role
+	private static final String ME_METHOD = "GET";
+	private static final String ME_PATH = "/admin/v1/me/**";
 	// The unique constraint on roles.name; the guard against two creates racing past the check in insertRole
 	private static final String NAME_CONSTRAINT = "uk_roles_name";
 	// The link from user_roles to roles; the guard against a user getting the role while it is being deleted
@@ -95,7 +96,7 @@ public class RoleService {
 	}
 
 	/**
-	 * Saves the role, its sidebar permission row and the audit row in one transaction, commits, and only then
+	 * Saves the role, its /me permission row and the audit row in one transaction, commits, and only then
 	 * asks the gateway to sync: the gateway reads the table over its own connection and would not see
 	 * uncommitted rows. A failed sync leaves everything saved.
 	 */
@@ -129,11 +130,11 @@ public class RoleService {
 		// Read the row back, so createdAt and updatedAt (set by the database) are in the reply
 		entityManager.refresh(role);
 
-		ApiPermission sidebar = new ApiPermission(name, SIDEBAR_METHOD, SIDEBAR_PATH, null, null);
-		apiPermissionRepository.saveAndFlush(sidebar);
+		ApiPermission meRow = new ApiPermission(name, ME_METHOD, ME_PATH, null, null);
+		apiPermissionRepository.saveAndFlush(meRow);
 
 		List<PermissionSnapshot> permissions = new ArrayList<>();
-		permissions.add(PermissionSnapshot.of(sidebar));
+		permissions.add(PermissionSnapshot.of(meRow));
 		auditWriter.record(AuditAction.ROLE_CREATED, ENTITY_TYPE, role.getId().toString(), null,
 				new CreatedRole(RoleSnapshot.of(role), permissions));
 		return role;

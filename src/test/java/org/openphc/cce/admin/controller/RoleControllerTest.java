@@ -41,6 +41,7 @@ import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.AntPathMatcher;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -215,7 +216,7 @@ class RoleControllerTest {
 				+ " WHERE permission_name = 'FACILITY_ADMIN'");
 		assertThat(rows).hasSize(1);
 		assertThat(rows.get(0).get("http_method")).isEqualTo("GET");
-		assertThat(rows.get(0).get("uri_pattern")).isEqualTo("/admin/v1/me/menus");
+		assertThat(rows.get(0).get("uri_pattern")).isEqualTo("/admin/v1/me/**");
 
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.ROLE_CREATED, id.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT entity_type, before, after -> 'role' ->> 'name' AS role_name,"
@@ -225,9 +226,45 @@ class RoleControllerTest {
 		assertThat(audit.get("before")).isNull();
 		assertThat(audit.get("role_name")).isEqualTo("FACILITY_ADMIN");
 		assertThat(audit.get("is_system")).isEqualTo("false");
-		assertThat(audit.get("uri")).isEqualTo("/admin/v1/me/menus");
+		assertThat(audit.get("uri")).isEqualTo("/admin/v1/me/**");
 
 		verify(gatewaySyncClient, times(1)).sync(id);
+	}
+
+	@Test
+	void defaultRowOpensMeAndMeMenusAtTheGateway() throws Exception {
+		postRole(role("FACILITY_ADMIN")).andExpect(status().isCreated());
+		sendPendingWrites();
+
+		String pattern = jdbc.queryForObject("SELECT uri_pattern FROM api_permissions"
+				+ " WHERE permission_name = 'FACILITY_ADMIN'", String.class);
+		// The gateway matches paths with this same class
+		AntPathMatcher gatewayMatcher = new AntPathMatcher();
+		assertThat(gatewayMatcher.match(pattern, "/admin/v1/me")).isTrue();
+		assertThat(gatewayMatcher.match(pattern, "/admin/v1/me/menus")).isTrue();
+	}
+
+	@Test
+	void defaultRowPassesThePermissionsCheck() throws Exception {
+		String body = postRole(role("FACILITY_ADMIN"))
+				.andExpect(status().isCreated())
+				.andReturn().getResponse().getContentAsString();
+		String id = objectMapper.readTree(body).path("data").path("id").asText();
+
+		// The new role's own list, read and saved back unchanged
+		String current = mockMvc.perform(get("/admin/v1/roles/" + id + "/permissions")
+				.header("Authorization", "Bearer " + tokens.forUser("kc-admin")))
+				.andExpect(status().isOk())
+				.andReturn().getResponse().getContentAsString();
+		Map<String, Object> row = new LinkedHashMap<>();
+		row.put("httpMethod", objectMapper.readTree(current).path("data").path(0).path("httpMethod").asText());
+		row.put("uriPattern", objectMapper.readTree(current).path("data").path(0).path("uriPattern").asText());
+
+		mockMvc.perform(put("/admin/v1/roles/" + id + "/permissions")
+				.header("Authorization", "Bearer " + tokens.forUser("kc-admin"))
+				.contentType(MediaType.APPLICATION_JSON)
+				.content(objectMapper.writeValueAsString(Map.of("permissions", List.of(row)))))
+				.andExpect(status().isOk());
 	}
 
 	@Test
