@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -22,6 +23,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -290,7 +292,45 @@ class MeControllerTest {
 				.andExpect(content().json("{\"data\":[]}", JsonCompareMode.STRICT));
 	}
 
+	// ---- a role change on the same token ----
+
+	@Test
+	void roleChangeShowsOnTheSameToken() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		insertUser("kc-admin", "admin", null);
+		UUID doctor = insertRole("DOCTOR");
+		UUID nurse = insertRole("NURSE");
+		linkMenu(doctor, "dashboard");
+		linkMenu(nurse, "exports");
+		giveRole(aliceId, doctor);
+		// One token for the whole test; it says DOCTOR, like a token made before the change
+		String aliceToken = tokens.forUserWithClaim("kc-alice", "realm_access", Map.of("roles", List.of("DOCTOR")));
+
+		getMeWith(aliceToken).andExpect(jsonPath("$.data.roles").value(contains("DOCTOR")));
+		getMenusWith(aliceToken).andExpect(jsonPath("$.data[*].key").value(contains("dashboard")));
+
+		// Another admin gives alice NURSE too; a caller can't change their own roles
+		mockMvc.perform(put("/admin/v1/users/" + aliceId + "/roles")
+				.header("Authorization", "Bearer " + tokens.forUser("kc-admin"))
+				.contentType(MediaType.APPLICATION_JSON)
+				.content(objectMapper.writeValueAsString(Map.of("roleIds", List.of(doctor, nurse)))))
+				.andExpect(status().isOk());
+
+		getMeWith(aliceToken).andExpect(jsonPath("$.data.roles").value(contains("DOCTOR", "NURSE")));
+		getMenusWith(aliceToken).andExpect(jsonPath("$.data[*].key").value(contains("dashboard", "exports")));
+	}
+
 	// ---- helpers ----
+
+	private ResultActions getMeWith(String token) throws Exception {
+		return mockMvc.perform(get("/admin/v1/me").header("Authorization", "Bearer " + token))
+				.andExpect(status().isOk());
+	}
+
+	private ResultActions getMenusWith(String token) throws Exception {
+		return mockMvc.perform(get("/admin/v1/me/menus").header("Authorization", "Bearer " + token))
+				.andExpect(status().isOk());
+	}
 
 	private ResultActions getMenus(String keycloakId) throws Exception {
 		return mockMvc.perform(get("/admin/v1/me/menus")
