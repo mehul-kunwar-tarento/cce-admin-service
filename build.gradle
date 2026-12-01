@@ -50,3 +50,39 @@ compileJava {
 tasks.named('test') {
 	useJUnitPlatform()
 }
+
+// End-to-end scenarios (src/e2e): they call the running local stack, so they run only with ./gradlew e2e
+sourceSets {
+	e2e {
+		java.srcDir 'src/e2e/java'
+	}
+}
+
+configurations {
+	e2eImplementation.extendsFrom testImplementation
+	e2eRuntimeOnly.extendsFrom testRuntimeOnly
+}
+
+dependencies {
+	e2eImplementation 'com.fasterxml.jackson.core:jackson-databind'
+	e2eRuntimeOnly 'org.postgresql:postgresql'
+}
+
+tasks.register('e2e', Test) {
+	description = 'Scenarios S1–S6 against the running local stack: service, real gateway, Postgres, Keycloak.'
+	group = 'verification'
+	testClassesDirs = sourceSets.e2e.output.classesDirs
+	classpath = sourceSets.e2e.runtimeClasspath
+	useJUnitPlatform()
+	// Always run: the stack's data changes between runs even when the code doesn't
+	outputs.upToDateWhen { false }
+	testLogging {
+		events = ['passed', 'failed', 'skipped']
+		exceptionFormat = 'full'
+	}
+}
+
+// Compile the scenarios in every build, so they never go stale, but don't run them there
+tasks.named('check') {
+	dependsOn 'compileE2eJava'
+}
