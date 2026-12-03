@@ -8,8 +8,8 @@ with Keycloak.
 
 ## Local environment
 
-Postgres (database `admin_service`, port 5434) and Keycloak (realm `cce`, port 8180) in Docker.
-Needs Docker with Compose, `curl` and `jq`.
+Postgres (database `admin_service`, port 5434), Keycloak (realm `cce`, port 8180) and Mailpit
+(catches emails, web page on port 8025) in Docker. Needs Docker with Compose, `curl` and `jq`.
 
 ### Start
 
@@ -17,6 +17,13 @@ Needs Docker with Compose, `curl` and `jq`.
 cp .env.example .env              # first time only, then fill in the empty values
 docker compose up -d              # check with: docker compose ps  (both "healthy")
 ./local/create-superadmin.sh      # first time, and after every reset
+```
+
+Keycloak already running from before the admin console's client and mail settings were added?
+Run once (keeps all users and roles):
+
+```bash
+./local/setup-admin-ui.sh
 ```
 
 ### Stop

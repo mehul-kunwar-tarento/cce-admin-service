@@ -159,12 +159,16 @@ and no `local` profile: every value comes from an environment variable.
 |---|---|---|---|
 | `cce-admin-postgres` | `postgres:16` | `127.0.0.1:5434` | `postgres-data` |
 | `cce-admin-keycloak` | `quay.io/keycloak/keycloak:26.5.4` (same as `deploy-scripts`) | `127.0.0.1:8180` | `keycloak-data` |
+| `cce-admin-mailpit` | `axllent/mailpit:v1.34.1` | `127.0.0.1:8025` (web page) | none |
 
 - Postgres holds only the service's database `admin_service`. Flyway creates the tables on the
   service's first start (S2).
 - Keycloak runs in `start-dev` mode and keeps its own data in its built-in database
   (in the `keycloak-data` volume), not in Postgres.
-- Both have health checks; `docker compose ps` shows `healthy` when they are ready
+- Mailpit catches every email Keycloak sends (password reset) and shows it at
+  <http://localhost:8025>; nothing leaves the machine. Keycloak sends to it as host `mailpit`,
+  port 1025, inside Docker's network.
+- All three have health checks; `docker compose ps` shows `healthy` when they are ready
   (about 20 seconds).
 
 ### Commands
@@ -201,6 +205,12 @@ changing this file, reset (`docker compose down -v`) for the change to take effe
 | Realm role `SUPER_ADMIN` | Role of the first admin (SPEC D5) |
 | Client `cce-admin-service` | Confidential client with a service account. The service uses it to call the Keycloak Admin API. Secret from `.env`. Roles (in `realm-management`, realm `cce` only): `view-users`, `query-users`, `manage-users` |
 | Client `cce-admin-local` | Public client for test tokens. Browser login only, redirect `http://localhost:9999/callback`. Adds `cce-admin-service` to the token's `aud`. Local only |
+| Client `cce-admin-ui` | Public client for the admin console (`cce-admin-ui`) in the browser: Authorization Code + PKCE (S256), redirect and post-logout `http://localhost:3002/*`, web origin `http://localhost:3002`, no password grant. Adds `cce-admin-service` to the token's `aud`. Local only |
+| Mail settings (`smtpServer`) | Emails go to Mailpit (`mailpit:1025`), from `noreply@cce.local` |
+
+**Keycloak started before the admin console's client and mail settings were added:** run
+`./local/setup-admin-ui.sh` once. It copies the `cce-admin-ui` client and the mail settings from
+the realm file into the running realm and keeps every user and role. Safe to run again.
 
 The realm file holds no people and no secrets: `superadmin` comes from the script below, and the
 client secret is read from `.env` (`${KEYCLOAK_CLIENT_SECRET}`) during import.
@@ -374,7 +384,7 @@ Every acceptance criterion in SPEC §4 names the test that proves it.
 | Service won't start, error names `DB_URL`, `JWT_ISSUER` or `JWT_AUDIENCE` | Started without the `local` profile. Use `SPRING_PROFILES_ACTIVE=local` |
 | `superadmin`'s token gets 403 `FORBIDDEN` (planned, S2a / S3) | Not linked yet. Check the startup log for the bootstrap ERROR (`create superadmin in Keycloak first`, missing `SUPER_ADMIN` role, no email) and that `BOOTSTRAP_ADMIN_USERNAME` is set; fix, then restart the service. After a Keycloak reset, `superadmin` has a new id — reset the DB too |
 | Creating or deleting a role, or saving permissions, returns 502 `Gateway not reachable at http://localhost:8095` | No gateway on 8095. The DB change is saved. Start the stand-in (§10.1) or the real gateway (§10.2); then, for a role that exists, call `POST /admin/v1/roles/{id}/sync` (S11) |
-| Reset password returns 502 locally (planned, S10) | S0's Keycloak has no mail server. Expected locally; tests mock Keycloak |
+| Reset password returns 502 locally | Mailpit is not running (`docker compose up -d`), or this Keycloak predates the mail settings: run `./local/setup-admin-ui.sh`. The email itself is at <http://localhost:8025> |
 | Every call gets 401 `Missing or invalid token.` | No token, an expired one, one from another realm (`iss`), or one not meant for this service (`aud` without `cce-admin-service`). Get a fresh one with `get-token.sh`; the reason is in the DEBUG log of `JsonAuthEntryPoint` |
 | `./gradlew build` fails in `MigrationTest` | Docker isn't running; Testcontainers needs it |
 | `client version 1.32 is too old` in a migration test | Docker 29 needs Testcontainers 1.21.4 or newer, pinned in `build.gradle`. Keep the pin until Spring Boot brings a newer version |

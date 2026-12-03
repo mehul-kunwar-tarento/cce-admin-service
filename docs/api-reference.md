@@ -438,8 +438,9 @@ An admin may reset their own password. No link lifespan or redirect is passed: K
 defaults apply. If the audit insert fails after Keycloak sent the email, the answer is 500; nothing
 is half done between the two systems.
 
-> Locally, S0's Keycloak has no mail server, so a real reset returns 502. Tests mock Keycloak;
-> real email delivery is not tested (S10 rule h).
+> Locally, Keycloak sends the email to Mailpit (docker compose), so a real reset returns 204 and
+> the email can be read at <http://localhost:8025>. Without Mailpit the reset returns 502. Tests
+> mock Keycloak.
 
 ---
 
@@ -1058,7 +1059,7 @@ The message always says what **was** saved, so the caller knows what to retry.
 | Status / roles, first Keycloak call failed | `<Status\|Roles> not changed. Keycloak error: <reason>. Nothing was changed.` |
 | Status, half-done | `Status change only partly applied: Keycloak account <enabled\|disabled>, user record still <old status>. Keycloak and the user record now differ; an operator must fix it.` |
 | Roles, half-done | `Role change only partly applied in Keycloak. Keycloak and the user record now differ; an operator must fix it.` |
-| Reset password, Keycloak failed | `Password reset email not sent. Keycloak error: <reason>.` — locally `Failed to send execute actions email: Invalid sender address 'null'. …` (no mail server) |
+| Reset password, Keycloak failed | `Password reset email not sent. Keycloak error: <reason>.` — e.g. `Failed to send execute actions email: Invalid sender address 'null'. …` when Keycloak has no mail settings |
 
 Every half-done case also writes an ERROR log and a `*_FAILED` audit row.
 
