@@ -47,8 +47,13 @@ set -a        # every variable read here is exported, so the gateway sees it
 . ./local/gateway.env.example
 set +a
 
-# Start in the background; nohup keeps it running after this script ends
+# A fresh log for every start. When an earlier gateway is stopped, the Gradle run that started it writes
+# "BUILD FAILED" into its log a moment later; removing the file first sends that line to the old, deleted file,
+# so the check below only ever reads this start's output.
 mkdir -p build
+rm -f "$LOG"
+
+# Start in the background; nohup keeps it running after this script ends
 cd "$GATEWAY_DIR"
 nohup ./gradlew bootRun > "$LOG" 2>&1 &
 cd "$REPO_DIR"
