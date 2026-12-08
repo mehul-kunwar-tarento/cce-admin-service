@@ -59,6 +59,21 @@ services:
       retries: 12
       start_period: 30s
 
+  # Catches every email Keycloak sends (e.g. password reset) and shows it on a web page.
+  # Nothing leaves the machine.
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    container_name: cce-admin-mailpit
+    ports:
+      # Web page with the caught emails. SMTP (1025) is reachable only inside Docker's network,
+      # where Keycloak sends to it as host "mailpit" (realm file, smtpServer).
+      - "127.0.0.1:8025:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
 volumes:
   postgres-data:
   keycloak-data:

@@ -3,6 +3,13 @@
   "enabled": true,
   "displayName": "CCE (local)",
 
+  "smtpServer": {
+    "host": "mailpit",
+    "port": "1025",
+    "from": "noreply@cce.local",
+    "fromDisplayName": "CCE Admin (local)"
+  },
+
   "roles": {
     "realm": [
       {
@@ -37,6 +44,36 @@
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "redirectUris": ["http://localhost:9999/callback"],
+      "protocolMappers": [
+        {
+          "name": "audience cce-admin-service",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "cce-admin-service",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "cce-admin-ui",
+      "name": "cce-admin-ui (admin console)",
+      "description": "Public client for the admin console in the browser (Authorization Code + PKCE). Local only.",
+      "enabled": true,
+      "publicClient": true,
+      "serviceAccountsEnabled": false,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost:3002/*"],
+      "webOrigins": ["http://localhost:3002"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:3002/*"
+      },
       "protocolMappers": [
         {
           "name": "audience cce-admin-service",
