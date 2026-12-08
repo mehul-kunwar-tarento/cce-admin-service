@@ -134,8 +134,10 @@ during a DB blip (S1).
 
 #### GET /swagger-ui.html · GET /v3/api-docs
 
-No token. Swagger UI and the OpenAPI 3 spec; every endpoint in this document is listed there
-(checked in S13). The spec declares a Bearer JWT for every endpoint except health, so Swagger UI
+No token. Swagger UI and the OpenAPI 3 spec; every endpoint in this document is listed there,
+exactly the PRD's 24 (`ApiDocsE2E`, S13). Only the success answers are described there; Swagger UI
+shows the error answers as "Undocumented", and they are listed in §5 instead (describing them in the
+spec is left for iteration 2). The spec declares a Bearer JWT for every endpoint except health, so Swagger UI
 has an **Authorize** button: paste a token once and "Try it out" sends it (S2a).
 
 ---
@@ -1091,8 +1093,19 @@ reaches Keycloak or the gateway is caught as a 502 instead.
 
 | Who answers | Why | Body |
 |-------------|-----|------|
-| gateway-service | The caller's role has no `api_permissions` row for this method + URL | The gateway's own; not defined here |
-| cce-admin-service | Valid token, but the caller is not in `users` or not ACTIVE | `{"error":{"code":"FORBIDDEN","message":"Your account is not set up …"}}` or `…"Your account is not active …"` (§5.3) |
+| gateway-service | The caller's role has no `api_permissions` row for this method + URL | `{"error":"Forbidden","message":"Access denied: Insufficient permissions","status":403}` — `error` is **text** |
+| cce-admin-service | Valid token, but the caller is not in `users` or not ACTIVE | `{"error":{"code":"FORBIDDEN","message":"Your account is not set up …"}}` or `…"Your account is not active …"` (§5.3) — `error` is an **object** with a `code` |
+
+So a client tells them apart by the type of `error`. Checked against the real gateway in S13
+(`S3RoleSetupE2E`, `S5DeactivateUserE2E`).
+
+The gateway's other own answers, before a call reaches this service:
+
+| Situation | Status | Body |
+|-----------|--------|------|
+| Token invalid or expired | 401 | `{"error":"Unauthorized","message":"Invalid or expired token","status":401}` |
+| No `Authorization` header | **500** | `{"message":"Invalid Authorization header","status":500}` (the gateway's handling, not ours to change) |
+| Path outside `/admin/**` (e.g. `/v3/api-docs`) | not forwarded | call this service on :8085 directly |
 
 ---
 
@@ -1111,8 +1124,6 @@ POST {GATEWAY_BASE_URL}/api/permissions/sync-to-keycloak
   for every `permission_name` and deletes realm roles with no rows (D4).
 - `GATEWAY_BASE_URL` local default `http://localhost:8095` (D3).
 
-| Gateway reply | Result |
-|---------------|--------|
 | Gateway reply | Reason (`GatewaySyncException` message) |
 |---------------|--------|
 | 200 + `success: true` | Success, no log |
