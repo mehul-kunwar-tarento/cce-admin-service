@@ -483,7 +483,7 @@ stays configurable. This must be answered (Q4) before the dev deploy in iteratio
 | `cce-admin-postgres` | `docker-compose.yml`, `postgres:16` | 5434 | Database `admin_service` |
 | `cce-admin-keycloak` | `docker-compose.yml`, `quay.io/keycloak/keycloak:26.5.4` | 8180 | Realm `cce` from `local/keycloak/cce-realm-local.json` |
 | cce-admin-service | Gradle, on the host | 8085 | This service |
-| gateway-service | Optional; run unchanged with env vars (S13) | 8095 | Real sync and real per-URL checks; otherwise the service is called directly |
+| gateway-service | `./local/start-gateway.sh`: run unchanged from `../gateway-service`, env vars only (S13) | 8095 | Real sync and real per-URL checks; needed by `./gradlew e2e`. Without it the service is called directly |
 
 Details: [Developer Setup](developer-setup.md).
 

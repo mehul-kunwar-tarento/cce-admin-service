@@ -55,3 +55,15 @@ Read from a real token on 2026-11-12:
 | `JWT_ISSUER` | `http://localhost:8180/realms/cce` | `iss` |
 | `JWT_AUDIENCE` | `cce-admin-service` | `aud` (`["cce-admin-service", "account"]`) |
 | `JWT_ROLES_CLAIM_PATH` | `realm_access.roles` | holds `SUPER_ADMIN` |
+
+### End-to-end run through the real gateway
+
+With the service running (`SPRING_PROFILES_ACTIVE=local ./gradlew bootRun`) and
+`../gateway-service` checked out:
+
+```bash
+./local/start-gateway.sh          # real gateway-service on :8095
+./gradlew e2e                     # the PRD's six scenarios + the OpenAPI check
+```
+
+Details: [docs/developer-setup.md](docs/developer-setup.md) §10.2 and §13.

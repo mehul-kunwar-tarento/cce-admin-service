@@ -54,7 +54,9 @@ cce-admin-service/
 │   │   └── cce-realm-local.json  # Realm "cce", imported when Keycloak starts
 │   ├── create-superadmin.sh      # Creates the test user superadmin
 │   ├── get-token.sh              # Prints a token for superadmin, or for another user: get-token.sh <user> <password>
-│   └── FakeGateway.java          # Stand-in gateway for local demos (S6, §10.1)
+│   ├── FakeGateway.java          # Stand-in gateway for local demos (S6, §10.1)
+│   ├── start-gateway.sh          # Starts the real gateway-service on :8095 (S13, §10.2)
+│   └── gateway.env.example       # The gateway's settings, no secrets; read by start-gateway.sh (S13)
 ├── docs/                         # This guide and the other design docs
 ├── build.gradle, settings.gradle          # Gradle build (S1)
 ├── gradlew, gradlew.bat, gradle/wrapper/  # Gradle wrapper, committed (S1)
@@ -67,20 +69,13 @@ cce-admin-service/
     │       └── db/migration/
     │           ├── V1__schema.sql         # pgcrypto + 7 tables (S2)
     │           └── V2__seed.sql           # 12 menus, SUPER_ADMIN, its 5 permission rows (S2)
-    └── test/
-        ├── java/org/openphc/cce/admin/…   # Tests (§13)
-        └── resources/db/gateway-api-permissions-seed.sql  # Copy of the gateway's server seed (S2)
-```
-
-Planned additions (sub-task in brackets):
-
-```
-cce-admin-service/
-└── local/
-    ├── gateway.env.example                # Env vars for the local gateway, no secrets (S13)
-    └── scenarios/
-        ├── README.md                      # Start order and how to run the scripts (S13)
-        └── s1.sh … s6.sh                  # End-to-end scenario scripts (S13)
+    ├── test/
+    │   ├── java/org/openphc/cce/admin/…   # Tests (§13)
+    │   └── resources/db/gateway-api-permissions-seed.sql  # Copy of the gateway's server seed (S2)
+    └── e2e/java/org/openphc/cce/admin/e2e/  # End-to-end scenarios against the running stack (S13, §13)
+        ├── S1SidebarE2E.java … S6SyncFailureE2E.java   # The PRD's six scenarios
+        ├── ApiDocsE2E.java                # /v3/api-docs lists the PRD's 24 endpoints
+        └── support/                       # HTTP, SQL, Keycloak and gateway helpers
 ```
 
 ## 4. Gradle Build Configuration
@@ -102,6 +97,7 @@ has today; later rows are planned. Versions not written here come from the Sprin
 | `spring-boot-starter-oauth2-resource-server` | JWT validation via JWKS: signature, `iss`, `aud`, `exp` | S3 |
 | `org.keycloak:keycloak-admin-client` 26.0.13 | Keycloak Admin API (the 26.0 line is made for Keycloak 26 servers) | S2a |
 | `org.wiremock:wiremock-standalone` 3.13.2 (test only) | Fake gateway in tests | S6a |
+| Source set `e2e` + task `e2e` (`jackson-databind`, `postgresql` driver; test dependencies reused) | End-to-end scenarios in `src/e2e`. `./gradlew build` only compiles them; `./gradlew e2e` runs them against the running stack (§13) | S13 |
 
 
 ## 5. Settings (`.env`)
@@ -240,6 +236,8 @@ For another user, e.g. to show that a deactivated user's token gets 403:
 `./local/get-token.sh alice '<password>'`. Users made by `POST /users` have no password, so for a
 local demo set one by hand in Keycloak's admin console (Users → alice → Credentials → Set password,
 Temporary off) and remove the pending "Update Password" action. Never through the admin service.
+The end-to-end scenarios (§13) do the same for the users they create, through Keycloak's Admin API
+(`support/Keycloak.setPassword`); local only.
 
 To read what is inside:
 
@@ -298,23 +296,46 @@ and deleting roles answer 201 / 204. It **syncs nothing**: Keycloak gets no real
 user can't be created with a role made this way (S8); that needs the real gateway (§10.2). It is
 never used on a server, where `GATEWAY_BASE_URL` points at the real gateway.
 
-### 10.2 Optional: the real gateway locally (S13)
+### 10.2 The real gateway locally (S13)
 
 To run the real sync and the real per-URL permission checks, run gateway-service **unchanged** on
-:8095 with environment variables only (S13):
+:8095. It needs a checkout next to this repo (`../gateway-service`, or set `GATEWAY_DIR`) and only
+environment variables:
 
-| Variable | Value |
-|----------|-------|
-| `SERVER_PORT` | `8095` |
-| `DATABASE_URL` | R2DBC URL of Postgres on port 5434, database `admin_service` |
-| `KEYCLOAK_SERVER_URL` | `http://localhost:8180` |
-| `KEYCLOAK_TARGET_REALM` | `cce` |
-| Keycloak master-realm admin login | From `.env` (`KEYCLOAK_ADMIN_USER` / `KEYCLOAK_ADMIN_PASSWORD`) |
-| `JWT_ISSUER` | `http://localhost:8180/realms/cce` |
+```bash
+# §10 steps 1–3 first; stop the stand-in (§10.1) if it runs: ss -ltnp 'sport = :8095' → kill <pid>
+./local/start-gateway.sh
+# Starting gateway-service on :8095 (log: build/gateway.log) …
+# Gateway up on http://localhost:8095 after 15s
+```
+
+The script reads `.env`, then `local/gateway.env.example` (no secrets: its `${…}` take the passwords
+from `.env`), refuses when something already listens on :8095, starts the gateway in the background
+and waits until `/actuator/health` answers. Stop it by its port: `ss -ltnp 'sport = :8095'`, then
+`kill <pid>`.
+
+| Variable | Local value |
+|----------|-------------|
+| `SERVER_PORT` | `8095` (8090 is the local Protocol service) |
+| `DATABASE_URL`, `DATABASE_USERNAME`, `DATABASE_PASSWORD` | `r2dbc:postgresql://localhost:5434/admin_service`, user and password from `.env` |
+| `KEYCLOAK_SERVER_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_TARGET_REALM` | `http://localhost:8180`, `master`, `cce` |
+| `KEYCLOAK_ADMIN_USERNAME`, `KEYCLOAK_ADMIN_PASSWORD` | `KEYCLOAK_ADMIN_USER` / `KEYCLOAK_ADMIN_PASSWORD` from `.env` |
+| `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_ROLES_CLAIM_PATH` | `http://localhost:8180/realms/cce`, `account`, `realm_access.roles` |
 | `ADMIN_SERVICE_URI` | `http://localhost:8085` |
+| `ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:3002` (the admin console's address must be listed, or its POST / PUT / DELETE get an empty 403) |
 
-The variables come in `local/gateway.env.example` (no secrets); exact names, values and the run
-command are confirmed in S13. Start order: §10 steps 1–3, then the gateway.
+What to know about it:
+
+- It forwards only `/admin/**`, each call after its own token and rule check. `/admin/v1/health`
+  through it needs a token (it treats only `/health`, `/actuator`, … as public); Swagger
+  (`/v3/api-docs`, `/swagger-ui.html`) is not forwarded: use :8085 for those.
+- It keeps its rules (`api_permissions`) in memory: loaded at start and again on every sync.
+- **Every sync deletes the realm roles of realm `cce` that have no `api_permissions` row** (except
+  `default-roles-*`, `offline_*`, `uma_*`). Don't create realm roles by hand while using it; before
+  its first sync, compare the realm roles with `SELECT DISTINCT permission_name FROM api_permissions`.
+- Its own answers differ from ours: see api-reference §5.6.
+- The stand-in answers `/actuator/health` with 404, the real one with 200: that is how the
+  end-to-end scenarios tell them apart (§13).
 
 ## 11. Verifying the Setup
 
@@ -350,6 +371,7 @@ minutes, then repeat (S2a).
 | `./gradlew test` | Tests only |
 | `./gradlew test --tests MigrationTest` | One test class |
 | `SPRING_PROFILES_ACTIVE=local ./gradlew bootRun` | Run the service locally |
+| `./gradlew e2e` | End-to-end scenarios against the running stack (§13); one: `./gradlew e2e --tests '*S3*'` |
 | `./gradlew bootJar` | Build the JAR only (no tests) |
 | `./gradlew dependencies` | Show the dependency tree |
 
@@ -366,9 +388,36 @@ minutes, then repeat (S2a).
 | Gateway client test | `HttpGatewaySyncClientTest`: WireMock plays the gateway: 200 / 200 not JSON / 206 / 500 / 404 / refused / timeout | S6a |
 | Audit assertion | `AuditAssert.exactlyOneRow(jdbc, action, entityId)`: every mutating endpoint has a test that asserts exactly one `audit_log` row (B-50) | S4 onwards |
 | Error-handler / security tests | Test-only controllers under `src/test` | S1, S3 |
-| End-to-end scenarios | `local/scenarios/s1.sh` … `s6.sh`: curl through the local gateway, PASS / FAIL per check | S13 |
+| End-to-end scenarios | `src/e2e`, run with `./gradlew e2e` (below) | S13 |
 
 Every acceptance criterion in SPEC §4 names the test that proves it.
+
+### End-to-end scenarios (`./gradlew e2e`)
+
+The PRD's six scenarios, plus the OpenAPI check, against the **running** stack: nothing is mocked.
+Each scenario is one JUnit class; each step is one method, run in order; it creates its own roles
+and users with new names on every run (they stay in the local data).
+
+```bash
+docker compose up -d                                  # 1. Postgres, Keycloak, Mailpit
+SPRING_PROFILES_ACTIVE=local ./gradlew bootRun        # 2. the service (own terminal)
+./local/start-gateway.sh                              # 3. the real gateway (§10.2)
+./gradlew e2e                                         # 4. all scenarios
+```
+
+| Class | Scenario | Checks |
+|---|---|---|
+| `S1SidebarE2E` | Console user logs in | `/me` and `/me/menus` through the gateway; exactly the role's 2 menus |
+| `S2CreateUserE2E` | Onboard a user with 2 roles | 201; Keycloak account with both realm roles; `users`, `user_roles`, 1 `USER_CREATED` |
+| `S3RoleSetupE2E` | Create and set up a role | realm role straight away; menus; permissions; the role's user gets 200 on `GET /users`, the **gateway's** 403 on `POST /roles` and on `GET /users/{id}` |
+| `S4ChangeUserRolesE2E` | Change a user's roles | `[A, B]` → `[B, C]`: Keycloak and `user_roles` = `[B, C]`; 1 `USER_ROLES_UPDATED` |
+| `S5DeactivateUserE2E` | Deactivate a user | Keycloak disabled; INACTIVE, roles kept; old token → **our** 403; new login refused by Keycloak |
+| `S6SyncFailureE2E` | Sync fails, then Re-sync | **Stops the gateway**, saves straight on :8085 → 502, rows kept; starts it; `/sync` → 204 and the realm role exists. Always leaves the gateway running |
+| `ApiDocsE2E` | B-06 | `/v3/api-docs` lists exactly the PRD's 24 endpoints |
+
+Each class first checks that the **real** gateway is on :8095 (not the stand-in). Users made by
+`POST /users` get a password through Keycloak's Admin API and log in browser-style, so their
+tokens have `auth_time` like real ones.
 
 ## 14. Troubleshooting
 
@@ -386,6 +435,9 @@ Every acceptance criterion in SPEC §4 names the test that proves it.
 | Creating or deleting a role, or saving permissions, returns 502 `Gateway not reachable at http://localhost:8095` | No gateway on 8095. The DB change is saved. Start the stand-in (§10.1) or the real gateway (§10.2); then, for a role that exists, call `POST /admin/v1/roles/{id}/sync` (S11) |
 | Reset password returns 502 locally | Mailpit is not running (`docker compose up -d`), or this Keycloak predates the mail settings: run `./local/setup-admin-ui.sh`. The email itself is at <http://localhost:8025> |
 | Every call gets 401 `Missing or invalid token.` | No token, an expired one, one from another realm (`iss`), or one not meant for this service (`aud` without `cce-admin-service`). Get a fresh one with `get-token.sh`; the reason is in the DEBUG log of `JsonAuthEntryPoint` |
+| `start-gateway.sh`: `something already listens on :8095` | The stand-in or a gateway is running. `ss -ltnp 'sport = :8095'` → `kill <pid>`, then start again |
+| `./gradlew e2e`: `… is not the real gateway (/actuator/health → 404)` | The stand-in is on :8095. Stop it by its port, then `./local/start-gateway.sh` |
+| A call through :8095 without a token gets **500** `Invalid Authorization header` | The gateway's own answer when the header is missing (api-reference §5.6); add `Authorization: Bearer <token>` |
 | `./gradlew build` fails in `MigrationTest` | Docker isn't running; Testcontainers needs it |
 | `client version 1.32 is too old` in a migration test | Docker 29 needs Testcontainers 1.21.4 or newer, pinned in `build.gradle`. Keep the pin until Spring Boot brings a newer version |
 
