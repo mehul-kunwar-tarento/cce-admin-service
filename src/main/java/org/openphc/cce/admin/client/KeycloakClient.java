@@ -1,6 +1,7 @@
 package org.openphc.cce.admin.client;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /** What this service asks of Keycloak's Admin API. Every method throws KeycloakException when Keycloak fails. */
@@ -43,4 +44,25 @@ public interface KeycloakClient {
 
 	/** Has Keycloak email the user a link to set a new password (required action UPDATE_PASSWORD). */
 	void sendUpdatePasswordEmail(String keycloakId);
+
+	/**
+	 * Creates a realm role with these attributes and no description (the gateway sync writes that). Throws
+	 * KeycloakConflictException when a realm role with this name exists.
+	 */
+	KeycloakRole createRealmRole(String name, Map<String, String> attributes);
+
+	/** The realm role with this id; empty if there is none, or if the id belongs to a client role. */
+	Optional<KeycloakRole> findRealmRoleById(String id);
+
+	/** The realm role with exactly this name; empty if there is none. */
+	Optional<KeycloakRole> findRealmRoleByName(String name);
+
+	/** Every realm role of the realm with its attributes, Keycloak's own and other services' included. */
+	List<KeycloakRole> listRealmRoles();
+
+	/** Replaces the role's attributes with these; its name, description and composites stay. */
+	void updateRealmRoleAttributes(String id, Map<String, String> attributes);
+
+	/** Deletes the realm role; Keycloak takes it away from every user who had it. One already gone counts as deleted. */
+	void deleteRealmRole(String id);
 }

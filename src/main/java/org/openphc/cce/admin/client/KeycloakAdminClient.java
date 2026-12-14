@@ -3,7 +3,9 @@ package org.openphc.cce.admin.client;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -24,6 +26,7 @@ import org.springframework.stereotype.Component;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.client.ClientBuilder;
 import jakarta.ws.rs.core.Response;
@@ -292,6 +295,123 @@ public class KeycloakAdminClient implements KeycloakClient {
 			}
 			throw new KeycloakException(prefix(step), errorMessage(readJson(response), status), null);
 		}
+	}
+
+	@Override
+	public KeycloakRole createRealmRole(String name, Map<String, String> attributes) {
+		RoleRepresentation role = new RoleRepresentation();
+		role.setName(name);
+		role.setAttributes(toKeycloakAttributes(attributes));
+
+		String step = "create realm role " + name;
+		try {
+			keycloak.realm(realm).roles().create(role);
+		} catch (WebApplicationException e) {
+			throw answerFailure(step, e.getResponse());
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+		// Keycloak answers with no body, so the new role (and its id) is read back by name
+		Optional<KeycloakRole> created = findRealmRoleByName(name);
+		if (created.isEmpty()) {
+			throw new KeycloakException(prefix(step), "the new role could not be read back", null);
+		}
+		return created.get();
+	}
+
+	@Override
+	public Optional<KeycloakRole> findRealmRoleById(String id) {
+		RoleRepresentation role;
+		try {
+			role = keycloak.realm(realm).rolesById().getRole(id);
+		} catch (NotFoundException e) {
+			return Optional.empty();
+		} catch (RuntimeException e) {
+			throw failure("find realm role " + id, e);
+		}
+		// Ids are shared by realm and client roles; a client role (e.g. a menu) is not what was asked for
+		if (Boolean.TRUE.equals(role.getClientRole())) {
+			return Optional.empty();
+		}
+		return Optional.of(toKeycloakRole(role));
+	}
+
+	@Override
+	public Optional<KeycloakRole> findRealmRoleByName(String name) {
+		try {
+			RoleRepresentation role = keycloak.realm(realm).roles().get(name).toRepresentation();
+			return Optional.of(toKeycloakRole(role));
+		} catch (NotFoundException e) {
+			return Optional.empty();
+		} catch (RuntimeException e) {
+			throw failure("find realm role " + name, e);
+		}
+	}
+
+	@Override
+	public List<KeycloakRole> listRealmRoles() {
+		List<RoleRepresentation> roles;
+		try {
+			// false = full representation; the brief one Keycloak sends by default has no attributes
+			roles = keycloak.realm(realm).roles().list(false);
+		} catch (RuntimeException e) {
+			throw failure("list realm roles", e);
+		}
+		List<KeycloakRole> result = new ArrayList<>();
+		for (RoleRepresentation role : roles) {
+			result.add(toKeycloakRole(role));
+		}
+		return result;
+	}
+
+	@Override
+	public void updateRealmRoleAttributes(String id, Map<String, String> attributes) {
+		String step = "update the attributes of realm role " + id;
+		try {
+			// The whole role is read and sent back with only the attributes changed, so its description (written by
+			// the gateway sync) stays as it is
+			RoleRepresentation role = keycloak.realm(realm).rolesById().getRole(id);
+			role.setAttributes(toKeycloakAttributes(attributes));
+			keycloak.realm(realm).rolesById().updateRole(id, role);
+		} catch (WebApplicationException e) {
+			throw answerFailure(step, e.getResponse());
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+	}
+
+	@Override
+	public void deleteRealmRole(String id) {
+		try {
+			keycloak.realm(realm).rolesById().deleteRole(id);
+		} catch (NotFoundException e) {
+			// Already gone, which is what deleting it is for
+			return;
+		} catch (RuntimeException e) {
+			throw failure("delete realm role " + id, e);
+		}
+	}
+
+	private KeycloakRole toKeycloakRole(RoleRepresentation role) {
+		Map<String, String> attributes = new LinkedHashMap<>();
+		if (role.getAttributes() != null) {
+			for (Map.Entry<String, List<String>> attribute : role.getAttributes().entrySet()) {
+				List<String> values = attribute.getValue();
+				// This service writes one value per attribute; an attribute with none is left out
+				if (values != null && !values.isEmpty()) {
+					attributes.put(attribute.getKey(), values.get(0));
+				}
+			}
+		}
+		return new KeycloakRole(role.getId(), role.getName(), attributes);
+	}
+
+	private Map<String, List<String>> toKeycloakAttributes(Map<String, String> attributes) {
+		Map<String, List<String>> result = new LinkedHashMap<>();
+		for (Map.Entry<String, String> attribute : attributes.entrySet()) {
+			result.put(attribute.getKey(), List.of(attribute.getValue()));
+		}
+		return result;
 	}
 
 	private RoleRepresentation findByName(List<RoleRepresentation> roles, String name) {
