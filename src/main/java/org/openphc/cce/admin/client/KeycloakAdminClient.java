@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import org.jboss.resteasy.client.jaxrs.ResteasyClient;
@@ -17,6 +18,8 @@ import org.keycloak.admin.client.JacksonProvider;
 import org.keycloak.admin.client.Keycloak;
 import org.keycloak.admin.client.KeycloakBuilder;
 import org.keycloak.admin.client.resource.RoleScopeResource;
+import org.keycloak.admin.client.resource.RolesResource;
+import org.keycloak.representations.idm.ClientRepresentation;
 import org.keycloak.representations.idm.RoleRepresentation;
 import org.keycloak.representations.idm.UserRepresentation;
 import org.openphc.cce.admin.config.KeycloakProperties;
@@ -46,6 +49,9 @@ public class KeycloakAdminClient implements KeycloakClient {
 	private final ObjectMapper objectMapper = new ObjectMapper();
 	private final String realm;
 	private final String baseUrl;
+	// This service's own client, which also holds the client roles
+	private final String clientId;
+	private String ownClientUuid;
 
 	// Two constructors, so Spring is told which one to use
 	@Autowired
@@ -57,6 +63,7 @@ public class KeycloakAdminClient implements KeycloakClient {
 	KeycloakAdminClient(KeycloakProperties properties, Duration timeout) {
 		this.realm = properties.realm();
 		this.baseUrl = properties.baseUrl();
+		this.clientId = properties.clientId();
 		// Building does not connect; the first call fetches a token, then makes the request
 		this.keycloak = KeycloakBuilder.builder()
 				.serverUrl(properties.baseUrl())
@@ -357,19 +364,135 @@ public class KeycloakAdminClient implements KeycloakClient {
 		} catch (RuntimeException e) {
 			throw failure("list realm roles", e);
 		}
-		List<KeycloakRole> result = new ArrayList<>();
-		for (RoleRepresentation role : roles) {
-			result.add(toKeycloakRole(role));
-		}
-		return result;
+		return toKeycloakRoles(roles);
 	}
 
 	@Override
 	public void updateRealmRoleAttributes(String id, Map<String, String> attributes) {
-		String step = "update the attributes of realm role " + id;
+		updateRoleAttributes("update the attributes of realm role " + id, id, attributes);
+	}
+
+	@Override
+	public void deleteRealmRole(String id) {
+		deleteRole("delete realm role " + id, id);
+	}
+
+	@Override
+	public KeycloakRole createClientRole(String name, Map<String, String> attributes) {
+		RoleRepresentation role = new RoleRepresentation();
+		role.setName(name);
+		role.setAttributes(toKeycloakAttributes(attributes));
+
+		String step = "create client role " + name;
+		RolesResource clientRoles = ownClientRoles(step);
 		try {
-			// The whole role is read and sent back with only the attributes changed, so its description (written by
-			// the gateway sync) stays as it is
+			clientRoles.create(role);
+		} catch (WebApplicationException e) {
+			throw answerFailure(step, e.getResponse());
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+		// Keycloak answers with no body, so the new role (and its id) is read back by name
+		RoleRepresentation created;
+		try {
+			created = clientRoles.get(name).toRepresentation();
+		} catch (RuntimeException e) {
+			throw failure(step + " (read it back)", e);
+		}
+		return toKeycloakRole(created);
+	}
+
+	@Override
+	public Optional<KeycloakRole> findClientRoleById(String id) {
+		String step = "find client role " + id;
+		RoleRepresentation role;
+		try {
+			role = keycloak.realm(realm).rolesById().getRole(id);
+		} catch (NotFoundException e) {
+			return Optional.empty();
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+		// Ids are shared by realm roles and every client's roles; only a role of this service's client counts
+		if (!Boolean.TRUE.equals(role.getClientRole())) {
+			return Optional.empty();
+		}
+		if (!ownClientUuid(step).equals(role.getContainerId())) {
+			return Optional.empty();
+		}
+		return Optional.of(toKeycloakRole(role));
+	}
+
+	@Override
+	public List<KeycloakRole> listClientRoles() {
+		String step = "list client roles";
+		RolesResource clientRoles = ownClientRoles(step);
+		List<RoleRepresentation> roles;
+		try {
+			// false = full representation; the brief one has no attributes
+			roles = clientRoles.list(false);
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+		return toKeycloakRoles(roles);
+	}
+
+	@Override
+	public void updateClientRoleAttributes(String id, Map<String, String> attributes) {
+		updateRoleAttributes("update the attributes of client role " + id, id, attributes);
+	}
+
+	@Override
+	public void deleteClientRole(String id) {
+		deleteRole("delete client role " + id, id);
+	}
+
+	@Override
+	public List<String> listCompositeClientRoleIds(String realmRoleId) {
+		String step = "list the client roles inside realm role " + realmRoleId;
+		String clientUuid = ownClientUuid(step);
+		Set<RoleRepresentation> roles;
+		try {
+			// Keycloak sends these without attributes, and this call has no option for the full form
+			roles = keycloak.realm(realm).rolesById().getClientRoleComposites(realmRoleId, clientUuid);
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+		List<String> ids = new ArrayList<>();
+		for (RoleRepresentation role : roles) {
+			ids.add(role.getId());
+		}
+		return ids;
+	}
+
+	@Override
+	public void addComposites(String realmRoleId, List<String> clientRoleIds) {
+		String step = "add client roles " + String.join(", ", clientRoleIds) + " to realm role " + realmRoleId;
+		try {
+			keycloak.realm(realm).rolesById().addComposites(realmRoleId, rolesWithIds(clientRoleIds));
+		} catch (WebApplicationException e) {
+			throw answerFailure(step, e.getResponse());
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+	}
+
+	@Override
+	public void removeComposites(String realmRoleId, List<String> clientRoleIds) {
+		String step = "remove client roles " + String.join(", ", clientRoleIds) + " from realm role " + realmRoleId;
+		try {
+			keycloak.realm(realm).rolesById().deleteComposites(realmRoleId, rolesWithIds(clientRoleIds));
+		} catch (WebApplicationException e) {
+			throw answerFailure(step, e.getResponse());
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+	}
+
+	/** Realm and client roles alike: the whole role is read and sent back with only the attributes changed. */
+	private void updateRoleAttributes(String step, String id, Map<String, String> attributes) {
+		try {
+			// Sending the whole role keeps its description (a realm role's is written by the gateway sync)
 			RoleRepresentation role = keycloak.realm(realm).rolesById().getRole(id);
 			role.setAttributes(toKeycloakAttributes(attributes));
 			keycloak.realm(realm).rolesById().updateRole(id, role);
@@ -380,16 +503,60 @@ public class KeycloakAdminClient implements KeycloakClient {
 		}
 	}
 
-	@Override
-	public void deleteRealmRole(String id) {
+	/** Realm and client roles alike; Keycloak also takes the role out of every user and composite that has it. */
+	private void deleteRole(String step, String id) {
 		try {
 			keycloak.realm(realm).rolesById().deleteRole(id);
 		} catch (NotFoundException e) {
 			// Already gone, which is what deleting it is for
 			return;
 		} catch (RuntimeException e) {
-			throw failure("delete realm role " + id, e);
+			throw failure(step, e);
 		}
+	}
+
+	/** Keycloak finds a composite by its id alone, so the rest of each role is left empty. */
+	private List<RoleRepresentation> rolesWithIds(List<String> ids) {
+		List<RoleRepresentation> roles = new ArrayList<>();
+		for (String id : ids) {
+			RoleRepresentation role = new RoleRepresentation();
+			role.setId(id);
+			roles.add(role);
+		}
+		return roles;
+	}
+
+	private RolesResource ownClientRoles(String step) {
+		return keycloak.realm(realm).clients().get(ownClientUuid(step)).roles();
+	}
+
+	/**
+	 * Keycloak's internal id of this service's own client, which holds the client roles. Looked up on first use
+	 * and then kept: it never changes while the client exists.
+	 */
+	private synchronized String ownClientUuid(String step) {
+		if (ownClientUuid != null) {
+			return ownClientUuid;
+		}
+		List<ClientRepresentation> found;
+		try {
+			found = keycloak.realm(realm).clients().findByClientId(clientId);
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+		if (found.isEmpty()) {
+			throw new KeycloakException(prefix(step), "Keycloak has no client " + clientId, null);
+		}
+		ownClientUuid = found.get(0).getId();
+		return ownClientUuid;
+	}
+
+	private List<KeycloakRole> toKeycloakRoles(List<RoleRepresentation> roles) {
+		List<KeycloakRole> result = new ArrayList<>();
+		for (RoleRepresentation role : roles) {
+			result.add(toKeycloakRole(role));
+		}
+		return result;
 	}
 
 	private KeycloakRole toKeycloakRole(RoleRepresentation role) {

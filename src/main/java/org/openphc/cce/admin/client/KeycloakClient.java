@@ -65,4 +65,37 @@ public interface KeycloakClient {
 
 	/** Deletes the realm role; Keycloak takes it away from every user who had it. One already gone counts as deleted. */
 	void deleteRealmRole(String id);
+
+	/**
+	 * Creates a role on this service's own Keycloak client. Throws KeycloakConflictException when the client
+	 * already has a role with this name.
+	 */
+	KeycloakRole createClientRole(String name, Map<String, String> attributes);
+
+	/** The role of this service's client with this id; empty if there is none, or if the id is any other role's. */
+	Optional<KeycloakRole> findClientRoleById(String id);
+
+	/** Every role of this service's client, with its attributes. */
+	List<KeycloakRole> listClientRoles();
+
+	/** Replaces the client role's attributes with these; its name stays. */
+	void updateClientRoleAttributes(String id, Map<String, String> attributes);
+
+	/**
+	 * Deletes the client role; Keycloak also takes it out of every realm role that contains it. One already gone
+	 * counts as deleted.
+	 */
+	void deleteClientRole(String id);
+
+	/**
+	 * The ids of the roles of this service's client that this realm role contains. Ids only: Keycloak sends these
+	 * roles without their attributes; listClientRoles() has them.
+	 */
+	List<String> listCompositeClientRoleIds(String realmRoleId);
+
+	/** Puts these client roles inside the realm role. One it already contains is fine. */
+	void addComposites(String realmRoleId, List<String> clientRoleIds);
+
+	/** Takes these client roles out of the realm role. One it doesn't contain is fine. */
+	void removeComposites(String realmRoleId, List<String> clientRoleIds);
 }
