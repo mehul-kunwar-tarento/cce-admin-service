@@ -16,9 +16,9 @@ import org.springframework.test.web.servlet.MockMvc;
 
 // The JWT, Keycloak and gateway settings must have values for the app to start, even with security filters off
 @WebMvcTest(controllers = EnvelopeTestController.class,
-		properties = { "JWT_ISSUER=http://test-keycloak/realms/cce", "JWT_AUDIENCE=cce-admin-service",
-				"KEYCLOAK_BASE_URL=http://test-keycloak", "KEYCLOAK_CLIENT_SECRET=test-secret",
-				"GATEWAY_BASE_URL=http://test-gateway" })
+		properties = { "JWT_ISSUER=http://127.0.0.1:1/realms/cce", "JWT_AUDIENCE=cce-admin-service",
+				"KEYCLOAK_BASE_URL=http://127.0.0.1:1", "KEYCLOAK_CLIENT_SECRET=test-secret",
+				"GATEWAY_BASE_URL=http://127.0.0.1:2" })
 // Security filters off: this test checks only the response envelope and paging; security is tested in TokenCheckTest
 @AutoConfigureMockMvc(addFilters = false)
 class EnvelopeTest {

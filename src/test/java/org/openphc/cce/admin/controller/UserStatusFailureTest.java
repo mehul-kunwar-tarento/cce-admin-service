@@ -67,9 +67,9 @@ class UserStatusFailureTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
+		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
 		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -111,7 +111,7 @@ class UserStatusFailureTest {
 
 	@Test
 	void keycloakFailureChangesNothing(CapturedOutput output) throws Exception {
-		doThrow(new KeycloakException("Keycloak at http://test-keycloak: could not set enabled=false for user kc-alice: ",
+		doThrow(new KeycloakException("Keycloak at http://127.0.0.1:1: could not set enabled=false for user kc-alice: ",
 				"Connection refused", null)).when(keycloakClient).setEnabled(anyString(), anyBoolean());
 
 		patchStatus(alice, "INACTIVE")

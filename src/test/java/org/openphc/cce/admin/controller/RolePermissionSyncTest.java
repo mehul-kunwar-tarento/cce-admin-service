@@ -65,9 +65,9 @@ class RolePermissionSyncTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
+		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
 		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -130,7 +130,7 @@ class RolePermissionSyncTest {
 		List<String> reasons = new ArrayList<>();
 		reasons.add("Gateway reloaded its rules, but Keycloak role sync failed for: NURSE.");
 		reasons.add("Gateway sync error: Keycloak is down.");
-		reasons.add("Gateway not reachable at http://test-gateway.");
+		reasons.add("Gateway not reachable at http://127.0.0.1:2.");
 		reasons.add("Gateway did not answer within 10s.");
 
 		for (String reason : reasons) {

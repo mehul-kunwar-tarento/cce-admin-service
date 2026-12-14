@@ -66,9 +66,9 @@ class UserRolesFailureTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
+		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
 		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -157,7 +157,7 @@ class UserRolesFailureTest {
 		Map<String, Object> failure = failureRow();
 		assertThat(failure).containsEntry("entity_id", alice.toString()).containsEntry("keycloak_id", "kc-alice")
 				.containsEntry("failed_step", "remove realm roles")
-				.containsEntry("error", "Keycloak at http://test-keycloak: could not remove realm roles NURSE from user"
+				.containsEntry("error", "Keycloak at http://127.0.0.1:1: could not remove realm roles NURSE from user"
 						+ " kc-alice: HTTP 500")
 				.containsEntry("cleanup", "none — make Keycloak match the user record by hand");
 		assertThat(output).contains("ERROR").contains("USER_ROLES_UPDATE_FAILED USER " + alice);
@@ -193,7 +193,7 @@ class UserRolesFailureTest {
 	}
 
 	private KeycloakException failure(String step, String reason) {
-		return new KeycloakException("Keycloak at http://test-keycloak: could not " + step + ": ", reason, null);
+		return new KeycloakException("Keycloak at http://127.0.0.1:1: could not " + step + ": ", reason, null);
 	}
 
 	private void expectRolesUnchangedAndNoAudit() {

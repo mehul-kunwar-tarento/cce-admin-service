@@ -29,7 +29,7 @@ class ErrorTestController {
 
 	@GetMapping("/test/gateway-sync")
 	String gatewaySync() {
-		throw new GatewaySyncException("Gateway not reachable at http://test-gateway.");
+		throw new GatewaySyncException("Gateway not reachable at http://127.0.0.1:2.");
 	}
 
 	@GetMapping("/test/boom")

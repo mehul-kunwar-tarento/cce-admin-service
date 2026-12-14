@@ -62,7 +62,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 class UserUpdateFailureTest {
 
 	private static final Instant OLD = Instant.parse("2026-01-01T00:00:00Z");
-	private static final String PREFIX = "Keycloak at http://test-keycloak: could not update user kc-alice: ";
+	private static final String PREFIX = "Keycloak at http://127.0.0.1:1: could not update user kc-alice: ";
 
 	@Container
 	@ServiceConnection
@@ -74,9 +74,9 @@ class UserUpdateFailureTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
+		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
 		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
