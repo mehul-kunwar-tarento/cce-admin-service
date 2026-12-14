@@ -3,7 +3,11 @@ package org.openphc.cce.admin.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -19,6 +23,8 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.jupiter.api.AfterAll;
@@ -27,6 +33,8 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.audit.AuditAction;
 import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.GatewaySyncClient;
+import org.openphc.cce.admin.client.KeycloakClient;
+import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.security.TestTokens;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -96,6 +104,10 @@ class RoleControllerTest {
 	// No gateway in tests; each test says what the sync does, and checks whether it was called
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
+
+	// No Keycloak in tests; the delete tests say which menus the role's realm role holds
+	@MockitoBean
+	private KeycloakClient keycloakClient;
 
 	@BeforeEach
 	void insertAdmin() {
@@ -467,8 +479,7 @@ class RoleControllerTest {
 	@Test
 	void deleteIs204WithEverythingGone() throws Exception {
 		UUID id = insertRoleWithDescription("FACILITY_ADMIN", "Facility admin", null);
-		linkMenu(id, "dashboard");
-		linkMenu(id, "compliance");
+		realmRoleWithMenus("FACILITY_ADMIN", "dashboard", "compliance");
 		jdbc.update("INSERT INTO api_permissions (permission_name, http_method, uri_pattern) VALUES"
 				+ " ('FACILITY_ADMIN', 'GET', '/admin/v1/me/menus'), ('FACILITY_ADMIN', 'GET', '/insights/v1/**')");
 		// Another permission set that must not be touched
@@ -481,7 +492,8 @@ class RoleControllerTest {
 		sendPendingWrites();
 
 		assertThat(count("SELECT count(*) FROM roles WHERE name = 'FACILITY_ADMIN'")).isZero();
-		assertThat(count("SELECT count(*) FROM role_menus WHERE role_id = '" + id + "'")).isZero();
+		// Its realm role is emptied, so a new role with the same name can't find these menus in it
+		verify(keycloakClient).removeComposites("realm-FACILITY_ADMIN", List.of(menuId("dashboard"), menuId("compliance")));
 		assertThat(count("SELECT count(*) FROM api_permissions WHERE permission_name = 'FACILITY_ADMIN'")).isZero();
 		assertThat(count("SELECT count(*) FROM api_permissions WHERE permission_name = 'COLLECTOR_EVENTS_WRITE'"))
 				.isEqualTo(1);
@@ -518,14 +530,14 @@ class RoleControllerTest {
 	@Test
 	void deleteRoleHeldByAnInactiveUserIs409() throws Exception {
 		UUID id = insertRoleWithDescription("FACILITY_ADMIN", "Facility admin", null);
-		linkMenu(id, "dashboard");
+		realmRoleWithMenus("FACILITY_ADMIN", "dashboard");
 		UUID ravi = jdbc.queryForObject("INSERT INTO users (keycloak_id, username, email, status)"
 				+ " VALUES ('kc-ravi', 'ravi', 'ravi@x.com', 'INACTIVE') RETURNING id", UUID.class);
 		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", ravi, id);
 
 		expectDeleteRejected(id, "ROLE_IN_USE", "'FACILITY_ADMIN' is still held by at least one user (active or not)."
 				+ " Remove it from those users first. Nothing was deleted.");
-		assertThat(count("SELECT count(*) FROM role_menus WHERE role_id = '" + id + "'")).isEqualTo(1);
+		verify(keycloakClient, never()).removeComposites(anyString(), anyList());
 	}
 
 	// ---- helpers ----
@@ -546,8 +558,28 @@ class RoleControllerTest {
 		verifyNoInteractions(gatewaySyncClient);
 	}
 
-	private void linkMenu(UUID roleId, String menuKey) {
-		jdbc.update("INSERT INTO role_menus (role_id, menu_id) SELECT ?, id FROM menus WHERE key = ?", roleId, menuKey);
+	/** The role's realm role in the mocked Keycloak holds these menus, and they are the only menus. */
+	private void realmRoleWithMenus(String roleName, String... menuKeys) {
+		String realmRoleId = "realm-" + roleName;
+		when(keycloakClient.findRealmRoleByName(roleName))
+				.thenReturn(Optional.of(new KeycloakRole(realmRoleId, roleName, Map.of())));
+		List<String> ids = new ArrayList<>();
+		List<KeycloakRole> menus = new ArrayList<>();
+		int sortOrder = 10;
+		for (String key : menuKeys) {
+			ids.add(menuId(key));
+			menus.add(new KeycloakRole(menuId(key), "menu:" + key,
+					Map.of("label", key, "path", "/" + key, "type", "NAV", "sortOrder", String.valueOf(sortOrder),
+							"isActive", "true")));
+			sortOrder = sortOrder + 10;
+		}
+		when(keycloakClient.listCompositeClientRoleIds(realmRoleId)).thenReturn(ids);
+		when(keycloakClient.listClientRoles()).thenReturn(menus);
+	}
+
+	/** A fixed id per menu key, so the stubs and the checks agree. */
+	private String menuId(String key) {
+		return UUID.nameUUIDFromBytes(key.getBytes()).toString();
 	}
 
 	private ResultActions putRole(UUID id, Map<String, Object> body) throws Exception {

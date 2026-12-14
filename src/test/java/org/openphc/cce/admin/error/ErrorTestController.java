@@ -4,6 +4,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 
 import org.openphc.cce.admin.client.GatewaySyncException;
+import org.openphc.cce.admin.client.KeycloakException;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -30,6 +31,12 @@ class ErrorTestController {
 	@GetMapping("/test/gateway-sync")
 	String gatewaySync() {
 		throw new GatewaySyncException("Gateway not reachable at http://127.0.0.1:2.");
+	}
+
+	@GetMapping("/test/keycloak")
+	String keycloak() {
+		throw new KeycloakException("Keycloak at http://127.0.0.1:1: could not list client roles: ", "Connection refused",
+				null);
 	}
 
 	@GetMapping("/test/boom")

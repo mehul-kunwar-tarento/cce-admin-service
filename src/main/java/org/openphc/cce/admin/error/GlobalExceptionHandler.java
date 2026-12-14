@@ -8,6 +8,7 @@ import java.util.UUID;
 import jakarta.servlet.http.HttpServletRequest;
 
 import org.openphc.cce.admin.client.GatewaySyncException;
+import org.openphc.cce.admin.client.KeycloakException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -37,6 +38,16 @@ public class GlobalExceptionHandler {
 	@ExceptionHandler(ApiException.class)
 	public ResponseEntity<ErrorResponse> handleApiException(ApiException e) {
 		return build(e.getStatus(), e.getCode(), e.getMessage());
+	}
+
+	/**
+	 * A Keycloak call that a caller did not turn into its own 502 message. The caller gets only the reason; the full
+	 * message, with Keycloak's address and the step, goes to the log.
+	 */
+	@ExceptionHandler(KeycloakException.class)
+	public ResponseEntity<ErrorResponse> handleKeycloak(KeycloakException e) {
+		log.warn("{}", e.getMessage());
+		return build(HttpStatus.BAD_GATEWAY, ErrorCode.KEYCLOAK_SYNC_FAILED, "Keycloak error: " + e.getReason() + ".");
 	}
 
 	/** A gateway sync that a caller did not turn into its own 502 message; the reason alone still says what failed. */

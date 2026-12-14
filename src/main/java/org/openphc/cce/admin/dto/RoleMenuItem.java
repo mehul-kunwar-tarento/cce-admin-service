@@ -16,4 +16,8 @@ public record RoleMenuItem(
 	public static RoleMenuItem from(Menu menu) {
 		return new RoleMenuItem(menu.getId(), menu.getKey(), menu.getLabel(), menu.getType(), menu.getParentId());
 	}
+
+	public static RoleMenuItem from(MenuSnapshot menu) {
+		return new RoleMenuItem(menu.id(), menu.key(), menu.label(), menu.type(), menu.parentId());
+	}
 }

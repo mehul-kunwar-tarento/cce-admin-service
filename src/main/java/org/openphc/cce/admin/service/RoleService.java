@@ -19,7 +19,6 @@ import org.openphc.cce.admin.dto.RoleSnapshot;
 import org.openphc.cce.admin.dto.UpdateRoleRequest;
 import org.openphc.cce.admin.entity.ApiPermission;
 import org.openphc.cce.admin.entity.Role;
-import org.openphc.cce.admin.entity.RoleMenu;
 import org.openphc.cce.admin.error.ApiException;
 import org.openphc.cce.admin.error.ConstraintViolations;
 import org.openphc.cce.admin.error.ErrorCode;
@@ -55,6 +54,7 @@ public class RoleService {
 
 	private final RoleRepository roleRepository;
 	private final ApiPermissionRepository apiPermissionRepository;
+	private final RoleMenuService roleMenuService;
 	private final RoleMenuRepository roleMenuRepository;
 	private final UserRoleRepository userRoleRepository;
 	private final AuditWriter auditWriter;
@@ -63,11 +63,13 @@ public class RoleService {
 	private final TransactionTemplate newTransaction;
 
 	public RoleService(RoleRepository roleRepository, ApiPermissionRepository apiPermissionRepository,
-			RoleMenuRepository roleMenuRepository, UserRoleRepository userRoleRepository, AuditWriter auditWriter,
+			RoleMenuService roleMenuService, RoleMenuRepository roleMenuRepository,
+			UserRoleRepository userRoleRepository, AuditWriter auditWriter,
 			GatewaySyncClient gatewaySyncClient, EntityManager entityManager,
 			PlatformTransactionManager transactionManager) {
 		this.roleRepository = roleRepository;
 		this.apiPermissionRepository = apiPermissionRepository;
+		this.roleMenuService = roleMenuService;
 		this.roleMenuRepository = roleMenuRepository;
 		this.userRoleRepository = userRoleRepository;
 		this.auditWriter = auditWriter;
@@ -201,17 +203,14 @@ public class RoleService {
 			throw roleInUse(role.getName());
 		}
 
-		List<RoleMenu> links = roleMenuRepository.findByRoleId(id);
-		List<String> menuKeys = roleMenuRepository.findMenuKeysOfRole(id);
 		// Only the rows named after this role; other permission sets in the table are never touched
 		List<ApiPermission> rows = apiPermissionRepository.findByPermissionNameOrderById(role.getName());
 		List<PermissionSnapshot> permissions = new ArrayList<>();
 		for (ApiPermission row : rows) {
 			permissions.add(PermissionSnapshot.of(row));
 		}
-		DeletedRole before = new DeletedRole(RoleSnapshot.of(role), menuKeys, permissions);
-
-		roleMenuRepository.deleteAll(links);
+		// Menus are kept in Keycloak now; rows written before that would still block the delete
+		roleMenuRepository.deleteAll(roleMenuRepository.findByRoleId(id));
 		apiPermissionRepository.deleteAll(rows);
 		roleRepository.delete(role);
 		try {
@@ -225,6 +224,10 @@ public class RoleService {
 			throw e;
 		}
 
+		// After the database checks and deletes, so a role in use keeps its menus; before the commit, so a Keycloak
+		// failure rolls the delete back
+		List<String> menuKeys = roleMenuService.takeOutAllMenus(role.getName());
+		DeletedRole before = new DeletedRole(RoleSnapshot.of(role), menuKeys, permissions);
 		auditWriter.record(AuditAction.ROLE_DELETED, ENTITY_TYPE, id.toString(), before, null);
 		return role.getName();
 	}

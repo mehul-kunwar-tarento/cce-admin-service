@@ -64,7 +64,8 @@ public class AuditWriter {
 	/**
 	 * Adds one row for a change already saved in Keycloak, in a transaction of its own. Keycloak can't be rolled
 	 * back, so the change stands even if this row can't be written: then an ERROR line with the whole change is
-	 * the record, and this never throws, so the caller still answers with success.
+	 * the record, and this never throws, so the caller still answers with success. Needs a database connection of
+	 * its own: a caller that holds a transaction and a lock others wait for should use record() instead.
 	 */
 	public void recordAfterKeycloak(AuditAction action, String entityType, String entityId, Object before,
 			Object after) {

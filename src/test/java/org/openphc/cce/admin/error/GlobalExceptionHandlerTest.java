@@ -108,6 +108,17 @@ class GlobalExceptionHandlerTest {
 	}
 
 	@Test
+	void keycloakFailureNobodyCaughtIs502WithOnlyTheReason(CapturedOutput output) throws Exception {
+		mockMvc.perform(get("/test/keycloak"))
+				.andExpect(status().isBadGateway())
+				// Keycloak's address and the step stay out of the answer
+				.andExpect(error("KEYCLOAK_SYNC_FAILED", "Keycloak error: Connection refused."))
+				.andExpect(noSpringDefaultKeys());
+		assertThat(output).contains("WARN")
+				.contains("Keycloak at http://127.0.0.1:1: could not list client roles: Connection refused");
+	}
+
+	@Test
 	void unexpectedErrorIs500WithReferenceAndHidesTheDetail(CapturedOutput output) throws Exception {
 		MvcResult result = mockMvc.perform(get("/test/boom"))
 				.andExpect(status().isInternalServerError())

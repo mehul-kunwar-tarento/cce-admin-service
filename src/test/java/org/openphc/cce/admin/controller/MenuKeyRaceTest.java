@@ -1,7 +1,10 @@
 package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
 
 import java.net.URI;
@@ -20,6 +23,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.KeycloakClient;
+import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.security.TestTokens;
 import org.openphc.cce.admin.support.KeycloakMenus;
@@ -93,13 +97,7 @@ class MenuKeyRaceTest {
 	void constraintAloneGives409() throws Exception {
 		// The check before the create misses, as it does for the slower of two racing requests: the menu list it
 		// reads lacks dashboard, so only Keycloak's own refusal can stop the create
-		List<KeycloakRole> withoutDashboard = new ArrayList<>();
-		for (KeycloakRole role : keycloakClient.listClientRoles()) {
-			if (!role.name().equals("menu:dashboard")) {
-				withoutDashboard.add(role);
-			}
-		}
-		doReturn(withoutDashboard).when(keycloakClient).listClientRoles();
+		doReturn(listWithout("menu:dashboard")).when(keycloakClient).listClientRoles();
 
 		HttpResponse<String> response = postMenu("dashboard");
 		// Back to the real client for the checks below
@@ -108,6 +106,37 @@ class MenuKeyRaceTest {
 		assertThat(response.statusCode()).isEqualTo(409);
 		assertThat(response.body()).isEqualTo("{\"error\":{\"code\":\"DUPLICATE_MENU_KEY\","
 				+ "\"message\":\"A menu with key 'dashboard' already exists.\"}}");
+		assertThat(KeycloakMenus.count(keycloakClient)).isEqualTo(12);
+		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
+	}
+
+	@Test
+	void keycloakErrorWithTheMenuThereAfterwardsIs409() throws Exception {
+		// The losing request of a race: its check missed, then Keycloak's own database refused the create and
+		// Keycloak answered 500 instead of 409
+		doReturn(listWithout("menu:dashboard")).doCallRealMethod().when(keycloakClient).listClientRoles();
+		doThrow(new KeycloakException("Keycloak at x: could not create client role menu:dashboard: ", "unknown_error",
+				null)).when(keycloakClient).createClientRole(eq("menu:dashboard"), any());
+
+		HttpResponse<String> response = postMenu("dashboard");
+		reset(keycloakClient);
+
+		assertThat(response.statusCode()).isEqualTo(409);
+		assertThat(response.body()).contains("DUPLICATE_MENU_KEY");
+		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
+	}
+
+	@Test
+	void keycloakErrorWithoutTheMenuIs502() throws Exception {
+		doThrow(new KeycloakException("Keycloak at x: could not create client role menu:reports: ", "unknown_error",
+				null)).when(keycloakClient).createClientRole(eq("menu:reports"), any());
+
+		HttpResponse<String> response = postMenu("reports");
+		reset(keycloakClient);
+
+		assertThat(response.statusCode()).isEqualTo(502);
+		assertThat(response.body()).isEqualTo("{\"error\":{\"code\":\"KEYCLOAK_SYNC_FAILED\","
+				+ "\"message\":\"Keycloak error: unknown_error.\"}}");
 		assertThat(KeycloakMenus.count(keycloakClient)).isEqualTo(12);
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 	}
@@ -153,6 +182,17 @@ class MenuKeyRaceTest {
 				.POST(HttpRequest.BodyPublishers.ofString(body))
 				.build();
 		return http.send(request, HttpResponse.BodyHandlers.ofString());
+	}
+
+	/** Keycloak's client roles as they are now, without the named one. */
+	private List<KeycloakRole> listWithout(String roleName) {
+		List<KeycloakRole> roles = new ArrayList<>();
+		for (KeycloakRole role : keycloakClient.listClientRoles()) {
+			if (!role.name().equals(roleName)) {
+				roles.add(role);
+			}
+		}
+		return roles;
 	}
 
 	private int count(String sql) {

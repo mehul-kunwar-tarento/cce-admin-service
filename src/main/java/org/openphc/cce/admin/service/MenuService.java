@@ -1,7 +1,6 @@
 package org.openphc.cce.admin.service;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -14,6 +13,7 @@ import org.openphc.cce.admin.audit.AuditWriter;
 import org.openphc.cce.admin.bootstrap.MenuSeedRunner;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakConflictException;
+import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.dto.DeletedMenu;
 import org.openphc.cce.admin.dto.MenuRequest;
@@ -28,34 +28,21 @@ import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
-/**
- * The menu catalog: read as a tree, create, change and delete. Each menu is a role of this service's Keycloak
- * client named "menu:<key>", its fields kept as role attributes; a DETAIL menu's parent is kept by key.
- */
+/** The menu catalog: read as a tree, create, change and delete. How menus are kept in Keycloak: MenuCatalog. */
 @Service
 public class MenuService {
 
 	private static final String ENTITY_TYPE = "MENU";
 
-	// Attribute names on a menu's Keycloak role
-	private static final String LABEL = "label";
-	private static final String PATH = "path";
-	private static final String ICON = "icon";
-	private static final String TYPE = "type";
-	private static final String PARENT_KEY = "parentKey";
-	private static final String SORT_ORDER = "sortOrder";
-	private static final String IS_ACTIVE = "isActive";
-
-	// Sidebar order: sortOrder, then key when two are equal
-	private static final Comparator<MenuSnapshot> SIDEBAR_ORDER = Comparator.comparingInt(MenuSnapshot::sortOrder)
-			.thenComparing(MenuSnapshot::key);
-
 	private final KeycloakClient keycloakClient;
+	private final MenuCatalog menuCatalog;
 	private final RoleRepository roleRepository;
 	private final AuditWriter auditWriter;
 
-	public MenuService(KeycloakClient keycloakClient, RoleRepository roleRepository, AuditWriter auditWriter) {
+	public MenuService(KeycloakClient keycloakClient, MenuCatalog menuCatalog, RoleRepository roleRepository,
+			AuditWriter auditWriter) {
 		this.keycloakClient = keycloakClient;
+		this.menuCatalog = menuCatalog;
 		this.roleRepository = roleRepository;
 		this.auditWriter = auditWriter;
 	}
@@ -63,7 +50,7 @@ public class MenuService {
 	/** Every menu, inactive ones included: NAV menus in order, each with its DETAIL menus as children. */
 	public List<MenuResponse> getTree() {
 		// Sorted, so every list below comes out in sidebar order
-		List<MenuSnapshot> menus = allMenus();
+		List<MenuSnapshot> menus = menuCatalog.all();
 
 		List<MenuResponse> navNodes = new ArrayList<>();
 		Map<UUID, MenuResponse> navById = new HashMap<>();
@@ -91,7 +78,7 @@ public class MenuService {
 
 	/** Creates the menu in Keycloak, then writes its audit row. */
 	public MenuResponse create(MenuRequest request) {
-		List<MenuSnapshot> menus = allMenus();
+		List<MenuSnapshot> menus = menuCatalog.all();
 		if (findByKey(menus, request.key()) != null) {
 			throw duplicateKey(request.key());
 		}
@@ -107,6 +94,13 @@ public class MenuService {
 		} catch (KeycloakConflictException e) {
 			// Another request created the same key between the check above and this call
 			throw duplicateKey(request.key());
+		} catch (KeycloakException e) {
+			// When creates of the same key race, Keycloak's own database may refuse the loser before Keycloak can
+			// answer 409; it then answers 500. If the menu is there now, another request won.
+			if (findByKey(menuCatalog.all(), request.key()) != null) {
+				throw duplicateKey(request.key());
+			}
+			throw e;
 		}
 
 		MenuSnapshot menu = new MenuSnapshot(UUID.fromString(created.id()), request.key(), request.label(),
@@ -120,8 +114,8 @@ public class MenuService {
 	 * until all pass. The same values as now write nothing and no audit row.
 	 */
 	public MenuResponse update(UUID id, MenuRequest request) {
-		List<MenuSnapshot> menus = allMenus();
-		MenuSnapshot before = findById(menus, id);
+		List<MenuSnapshot> menus = menuCatalog.all();
+		MenuSnapshot before = MenuCatalog.findById(menus, id);
 		if (before == null) {
 			throw notFound(id);
 		}
@@ -163,8 +157,8 @@ public class MenuService {
 	 * refused.
 	 */
 	public void delete(UUID id) {
-		List<MenuSnapshot> menus = allMenus();
-		MenuSnapshot menu = findById(menus, id);
+		List<MenuSnapshot> menus = menuCatalog.all();
+		MenuSnapshot menu = MenuCatalog.findById(menus, id);
 		if (menu == null) {
 			throw notFound(id);
 		}
@@ -179,60 +173,21 @@ public class MenuService {
 		auditWriter.recordAfterKeycloak(AuditAction.MENU_DELETED, ENTITY_TYPE, id.toString(), before, null);
 	}
 
-	/** Every menu in Keycloak, in sidebar order. Roles of this client that aren't menus are left out. */
-	private List<MenuSnapshot> allMenus() {
-		List<KeycloakRole> menuRoles = new ArrayList<>();
-		for (KeycloakRole role : keycloakClient.listClientRoles()) {
-			if (role.name().startsWith(MenuSeedRunner.MENU_PREFIX)) {
-				menuRoles.add(role);
-			}
-		}
-
-		// A DETAIL keeps its parent's key; the API shows the parent's id
-		Map<String, UUID> idByKey = new HashMap<>();
-		for (KeycloakRole role : menuRoles) {
-			idByKey.put(keyOf(role), UUID.fromString(role.id()));
-		}
-
-		List<MenuSnapshot> menus = new ArrayList<>();
-		for (KeycloakRole role : menuRoles) {
-			menus.add(toMenu(role, idByKey));
-		}
-		menus.sort(SIDEBAR_ORDER);
-		return menus;
-	}
-
-	private MenuSnapshot toMenu(KeycloakRole role, Map<String, UUID> idByKey) {
-		Map<String, String> attributes = role.attributes();
-		UUID parentId = null;
-		String parentKey = attributes.get(PARENT_KEY);
-		if (parentKey != null) {
-			parentId = idByKey.get(parentKey);
-		}
-		return new MenuSnapshot(UUID.fromString(role.id()), keyOf(role), attributes.get(LABEL), attributes.get(PATH),
-				attributes.get(ICON), MenuType.valueOf(attributes.get(TYPE)), parentId,
-				Integer.parseInt(attributes.get(SORT_ORDER)), Boolean.parseBoolean(attributes.get(IS_ACTIVE)));
-	}
-
-	private String keyOf(KeycloakRole role) {
-		return role.name().substring(MenuSeedRunner.MENU_PREFIX.length());
-	}
-
 	/** A menu's fields as role attributes. A menu without an icon or parent has no such attribute at all. */
 	private Map<String, String> attributes(String label, String path, String icon, MenuType type, String parentKey,
 			int sortOrder, boolean isActive) {
 		Map<String, String> attributes = new LinkedHashMap<>();
-		attributes.put(LABEL, label);
-		attributes.put(PATH, path);
+		attributes.put(MenuCatalog.LABEL, label);
+		attributes.put(MenuCatalog.PATH, path);
 		if (icon != null) {
-			attributes.put(ICON, icon);
+			attributes.put(MenuCatalog.ICON, icon);
 		}
-		attributes.put(TYPE, type.name());
+		attributes.put(MenuCatalog.TYPE, type.name());
 		if (parentKey != null) {
-			attributes.put(PARENT_KEY, parentKey);
+			attributes.put(MenuCatalog.PARENT_KEY, parentKey);
 		}
-		attributes.put(SORT_ORDER, String.valueOf(sortOrder));
-		attributes.put(IS_ACTIVE, String.valueOf(isActive));
+		attributes.put(MenuCatalog.SORT_ORDER, String.valueOf(sortOrder));
+		attributes.put(MenuCatalog.IS_ACTIVE, String.valueOf(isActive));
 		return attributes;
 	}
 
@@ -248,7 +203,7 @@ public class MenuService {
 		if (parentId == null) {
 			throw invalid("A DETAIL menu needs a NAV parent in parentId.");
 		}
-		MenuSnapshot parent = findById(menus, parentId);
+		MenuSnapshot parent = MenuCatalog.findById(menus, parentId);
 		if (parent == null) {
 			throw invalid("parentId " + parentId + " is not a menu.");
 		}
@@ -284,15 +239,6 @@ public class MenuService {
 			}
 		}
 		return false;
-	}
-
-	private MenuSnapshot findById(List<MenuSnapshot> menus, UUID id) {
-		for (MenuSnapshot menu : menus) {
-			if (menu.id().equals(id)) {
-				return menu;
-			}
-		}
-		return null;
 	}
 
 	private MenuSnapshot findByKey(List<MenuSnapshot> menus, String key) {

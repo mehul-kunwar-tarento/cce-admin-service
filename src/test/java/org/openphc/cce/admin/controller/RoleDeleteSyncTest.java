@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.GatewaySyncException;
+import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.repository.UserRoleRepository;
 import org.openphc.cce.admin.security.TestTokens;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -85,6 +86,10 @@ class RoleDeleteSyncTest {
 
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
+
+	// No Keycloak in this test: with nothing stubbed the role has no realm role, so its delete has no menus to take out
+	@MockitoBean
+	private KeycloakClient keycloakClient;
 
 	// The real repository, so a test can make the "anyone holds it?" check miss
 	@MockitoSpyBean
