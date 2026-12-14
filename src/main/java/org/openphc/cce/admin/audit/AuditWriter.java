@@ -62,6 +62,23 @@ public class AuditWriter {
 	}
 
 	/**
+	 * Adds one row for a change already saved in Keycloak, in a transaction of its own. Keycloak can't be rolled
+	 * back, so the change stands even if this row can't be written: then an ERROR line with the whole change is
+	 * the record, and this never throws, so the caller still answers with success.
+	 */
+	public void recordAfterKeycloak(AuditAction action, String entityType, String entityId, Object before,
+			Object after) {
+		// The whole transaction, commit included, is inside the try: a commit error is caught here too
+		try {
+			AuditLog row = newRow(action, entityType, entityId, before, after);
+			newTransaction.executeWithoutResult(status -> repository.save(row));
+		} catch (RuntimeException e) {
+			log.error("Audit row for {} {} {} not written; the change is saved in Keycloak. before={}, after={}",
+					action, entityType, entityId, toJsonText(before), toJsonText(after), e);
+		}
+	}
+
+	/**
 	 * Records a change that reached Keycloak but not our database (or the reverse), for an operator to fix.
 	 * Always logs an ERROR line first, then writes the row in its own transaction, so it survives the
 	 * caller's rollback. Never throws: the caller is already handling a failure, and the log line is the
@@ -150,5 +167,18 @@ public class AuditWriter {
 			return null;
 		}
 		return objectMapper.valueToTree(value);
+	}
+
+	// For the log line: never throws, since it runs while handling another failure
+	private String toJsonText(Object value) {
+		try {
+			JsonNode json = toJson(value);
+			if (json == null) {
+				return "null";
+			}
+			return json.toString();
+		} catch (RuntimeException e) {
+			return String.valueOf(value);
+		}
 	}
 }

@@ -29,4 +29,10 @@ public record MenuResponse(
 		return new MenuResponse(menu.getId(), menu.getKey(), menu.getLabel(), menu.getPath(), menu.getIcon(),
 				menu.getType(), menu.getParentId(), menu.getSortOrder(), menu.isActive(), new ArrayList<>());
 	}
+
+	/** A node for this menu, with an empty children list to be filled by the caller. */
+	public static MenuResponse from(MenuSnapshot menu) {
+		return new MenuResponse(menu.id(), menu.key(), menu.label(), menu.path(), menu.icon(), menu.type(),
+				menu.parentId(), menu.sortOrder(), menu.isActive(), new ArrayList<>());
+	}
 }
