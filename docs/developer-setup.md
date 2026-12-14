@@ -199,10 +199,15 @@ changing this file, reset (`docker compose down -v`) for the change to take effe
 | Item | Purpose |
 |---|---|
 | Realm role `SUPER_ADMIN` | Role of the first admin (SPEC D5) |
-| Client `cce-admin-service` | Confidential client with a service account. The service uses it to call the Keycloak Admin API. Secret from `.env`. Roles (in `realm-management`, realm `cce` only): `view-users`, `query-users`, `manage-users` |
+| Client `cce-admin-service` | Confidential client with a service account. The service uses it to call the Keycloak Admin API. Secret from `.env`. Roles (in `realm-management`, realm `cce` only): `view-users`, `query-users`, `manage-users` (users), `view-realm`, `manage-realm` (realm roles), `view-clients`, `manage-clients` (the menu roles on this client) |
+| User profile (`components` → `UserProfileProvider`) | Keycloak's 4 default fields unchanged, plus `cceAdmin` (`true`), `status` (`ACTIVE` / `INACTIVE` / `LOCKED`), `facilityScope`, `lastLoginAt`. Ours are seen and edited by admins only, so a user can't change their own status in the account page. Keycloak 26 drops attributes the profile doesn't declare. Stored as one escaped JSON string under `kc.user.profile.config` (Keycloak's format); to edit it, change it in the admin console (Realm settings → User profile → JSON editor) and paste it back as a string |
 | Client `cce-admin-local` | Public client for test tokens. Browser login only, redirect `http://localhost:9999/callback`. Adds `cce-admin-service` to the token's `aud`. Local only |
 | Client `cce-admin-ui` | Public client for the admin console (`cce-admin-ui`) in the browser: Authorization Code + PKCE (S256), redirect and post-logout `http://localhost:3002/*`, web origin `http://localhost:3002`, no password grant. Adds `cce-admin-service` to the token's `aud`. Local only |
 | Mail settings (`smtpServer`) | Emails go to Mailpit (`mailpit:1025`), from `noreply@cce.local` |
+
+**`manage-clients` is broad:** it lets the service change any client of realm `cce`, secrets
+included, not only its own menu roles. Keycloak's fine-grained admin permissions could limit it to
+one client, at the cost of much more setup; not done for now.
 
 **Keycloak started before the admin console's client and mail settings were added:** run
 `./local/setup-admin-ui.sh` once. It copies the `cce-admin-ui` client and the mail settings from
