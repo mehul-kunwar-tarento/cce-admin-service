@@ -54,7 +54,7 @@ class BootstrapAdminTest {
 	static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16");
 
 	private static final KeycloakUser SUPERADMIN = new KeycloakUser("kc-123", "superadmin", "superadmin@cce.local",
-			"Super", "Admin");
+			"Super", "Admin", true, 1765700000000L, Map.of());
 
 	@MockitoBean
 	private KeycloakClient keycloakClient;
@@ -142,7 +142,8 @@ class BootstrapAdminTest {
 
 	@Test
 	void userWithoutEmailWritesNothing(CapturedOutput output) {
-		KeycloakUser noEmail = new KeycloakUser("kc-123", "superadmin", null, "Super", "Admin");
+		KeycloakUser noEmail = new KeycloakUser("kc-123", "superadmin", null, "Super", "Admin", true, 1765700000000L,
+				Map.of());
 		when(keycloakClient.findUserByUsername("superadmin")).thenReturn(Optional.of(noEmail));
 		when(keycloakClient.hasRealmRole("kc-123", "SUPER_ADMIN")).thenReturn(true);
 

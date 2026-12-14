@@ -98,4 +98,25 @@ public interface KeycloakClient {
 
 	/** Takes these client roles out of the realm role. One it doesn't contain is fine. */
 	void removeComposites(String realmRoleId, List<String> clientRoleIds);
+
+	/** The user with this id; empty if there is none. */
+	Optional<KeycloakUser> findUserById(String keycloakId);
+
+	/**
+	 * Every user whose attribute has exactly this value, all pages read. Searching, filtering and paging further
+	 * is the caller's job: Keycloak can't combine a text search with an attribute filter.
+	 */
+	List<KeycloakUser> listUsersWithAttribute(String name, String value);
+
+	/** The ids of every user given this realm role directly, all pages read. */
+	List<String> listUserIdsWithRealmRole(String roleName);
+
+	/** Names of the realm roles given to the user directly, Keycloak's default-roles-* included. */
+	List<String> listRealmRoleNames(String keycloakId);
+
+	/** Sets these attributes on the user; attributes not named here, and every other field, stay. */
+	void setUserAttributes(String keycloakId, Map<String, String> attributes);
+
+	/** Ends every Keycloak session of the user, so their refresh tokens stop working at once. */
+	void logoutUser(String keycloakId);
 }

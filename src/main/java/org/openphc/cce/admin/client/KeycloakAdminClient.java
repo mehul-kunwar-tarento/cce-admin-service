@@ -41,6 +41,9 @@ public class KeycloakAdminClient implements KeycloakClient {
 	// Longest wait for Keycloak to connect, and again to answer, before it counts as unreachable
 	static final Duration TIMEOUT = Duration.ofSeconds(10);
 
+	// Users per call when reading a whole list from Keycloak
+	static final int PAGE_SIZE = 100;
+
 	// Keycloak's name for "the user must set a new password at the next login"
 	private static final String UPDATE_PASSWORD = "UPDATE_PASSWORD";
 
@@ -88,9 +91,7 @@ public class KeycloakAdminClient implements KeycloakClient {
 		if (found.isEmpty()) {
 			return Optional.empty();
 		}
-		UserRepresentation user = found.get(0);
-		return Optional.of(new KeycloakUser(user.getId(), user.getUsername(), user.getEmail(), user.getFirstName(),
-				user.getLastName()));
+		return Optional.of(toKeycloakUser(found.get(0)));
 	}
 
 	@Override
@@ -487,6 +488,127 @@ public class KeycloakAdminClient implements KeycloakClient {
 		} catch (RuntimeException e) {
 			throw failure(step, e);
 		}
+	}
+
+	@Override
+	public Optional<KeycloakUser> findUserById(String keycloakId) {
+		try {
+			UserRepresentation user = keycloak.realm(realm).users().get(keycloakId).toRepresentation();
+			return Optional.of(toKeycloakUser(user));
+		} catch (NotFoundException e) {
+			return Optional.empty();
+		} catch (RuntimeException e) {
+			throw failure("find user " + keycloakId, e);
+		}
+	}
+
+	@Override
+	public List<KeycloakUser> listUsersWithAttribute(String name, String value) {
+		String step = "list users with " + name + "=" + value;
+		// Keycloak's attribute query: exact match on the value
+		String query = name + ":" + value;
+		List<KeycloakUser> result = new ArrayList<>();
+		int first = 0;
+		while (true) {
+			List<UserRepresentation> page;
+			try {
+				// null = enabled and disabled users alike; false = full representation, with attributes
+				page = keycloak.realm(realm).users().searchByAttributes(first, PAGE_SIZE, null, false, query);
+			} catch (RuntimeException e) {
+				throw failure(step, e);
+			}
+			for (UserRepresentation user : page) {
+				result.add(toKeycloakUser(user));
+			}
+			// A page that isn't full is the last one
+			if (page.size() < PAGE_SIZE) {
+				return result;
+			}
+			first = first + PAGE_SIZE;
+		}
+	}
+
+	@Override
+	public List<String> listUserIdsWithRealmRole(String roleName) {
+		String step = "list the users of realm role " + roleName;
+		List<String> ids = new ArrayList<>();
+		int first = 0;
+		while (true) {
+			List<UserRepresentation> page;
+			try {
+				// true = brief representation: only the ids are needed
+				page = keycloak.realm(realm).roles().get(roleName).getUserMembers(true, first, PAGE_SIZE);
+			} catch (RuntimeException e) {
+				throw failure(step, e);
+			}
+			for (UserRepresentation user : page) {
+				ids.add(user.getId());
+			}
+			if (page.size() < PAGE_SIZE) {
+				return ids;
+			}
+			first = first + PAGE_SIZE;
+		}
+	}
+
+	@Override
+	public List<String> listRealmRoleNames(String keycloakId) {
+		String step = "list the realm roles of user " + keycloakId;
+		RoleScopeResource userRealmRoles = keycloak.realm(realm).users().get(keycloakId).roles().realmLevel();
+		List<String> names = new ArrayList<>();
+		for (RoleRepresentation role : readRoles(step, userRealmRoles, false)) {
+			names.add(role.getName());
+		}
+		return names;
+	}
+
+	@Override
+	public void setUserAttributes(String keycloakId, Map<String, String> attributes) {
+		String step = "set attributes " + String.join(", ", attributes.keySet()) + " on user " + keycloakId;
+		try {
+			// Keycloak replaces the user's whole attribute set with the one sent, so the user is read first and
+			// sent back with only these attributes changed
+			UserRepresentation user = keycloak.realm(realm).users().get(keycloakId).toRepresentation();
+			Map<String, List<String>> all = new LinkedHashMap<>();
+			if (user.getAttributes() != null) {
+				all.putAll(user.getAttributes());
+			}
+			all.putAll(toKeycloakAttributes(attributes));
+			user.setAttributes(all);
+			keycloak.realm(realm).users().get(keycloakId).update(user);
+		} catch (WebApplicationException e) {
+			throw answerFailure(step, e.getResponse());
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+	}
+
+	@Override
+	public void logoutUser(String keycloakId) {
+		String step = "log out user " + keycloakId;
+		try {
+			keycloak.realm(realm).users().get(keycloakId).logout();
+		} catch (WebApplicationException e) {
+			throw answerFailure(step, e.getResponse());
+		} catch (RuntimeException e) {
+			throw failure(step, e);
+		}
+	}
+
+	private KeycloakUser toKeycloakUser(UserRepresentation user) {
+		Map<String, String> attributes = new LinkedHashMap<>();
+		if (user.getAttributes() != null) {
+			for (Map.Entry<String, List<String>> attribute : user.getAttributes().entrySet()) {
+				List<String> values = attribute.getValue();
+				// One value per attribute, as for roles; an attribute with none is left out
+				if (values != null && !values.isEmpty()) {
+					attributes.put(attribute.getKey(), values.get(0));
+				}
+			}
+		}
+		boolean enabled = Boolean.TRUE.equals(user.isEnabled());
+		return new KeycloakUser(user.getId(), user.getUsername(), user.getEmail(), user.getFirstName(),
+				user.getLastName(), enabled, user.getCreatedTimestamp(), attributes);
 	}
 
 	/** Realm and client roles alike: the whole role is read and sent back with only the attributes changed. */
