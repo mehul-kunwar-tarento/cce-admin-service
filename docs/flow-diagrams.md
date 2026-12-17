@@ -253,6 +253,7 @@ flowchart TD
         RMS[RoleMenuService]
         RPS[RolePermissionService]
         MS[MenuService]
+        CAT["MenuCatalog<br/>(reads menus from Keycloak)"]
     end
 
     subgraph client
@@ -266,6 +267,7 @@ flowchart TD
     subgraph bootstrap
         BAR[BootstrapAdminRunner]
         BAS[BootstrapAdminService]
+        MSR[MenuSeedRunner]
     end
 
     MeC --> MeS
@@ -276,6 +278,9 @@ flowchart TD
     MC --> MS
 
     UCS & UUS & USS & URS & PRS --> KCC
+    MS & RMS & MeS --> CAT
+    CAT & MS & RMS & MeS --> KCC
+    RS --> RMS
     RS & RPS --> GSC
 
     MeS & UCS & UQS & UUS & USS & URS & RS & RMS & RPS & MS --> REPO
@@ -283,6 +288,7 @@ flowchart TD
     AW --> REPO
 
     BAR --> KCC
+    MSR --> KCC
     BAR --> BAS
     BAS --> REPO
     BAS --> AW
@@ -293,7 +299,9 @@ flowchart TD
 ```
 
 `KeycloakClient` and `GatewaySyncClient` are interfaces, so service tests swap in fakes and can
-test "Keycloak worked, DB failed" without a real Keycloak (ARCHITECTURE.md §7).
+test "Keycloak worked, DB failed" without a real Keycloak (ARCHITECTURE.md §7). Since S15 the tests
+of menus, role menus and `/me/menus` use a real Keycloak in a container instead, because Keycloak is
+where those menus are kept (developer-setup §13).
 
 ## 7. Deployment Topology
 
@@ -428,7 +436,7 @@ flowchart TD
     C2 -->|Yes| E409S["409 SYSTEM_ROLE_IMMUTABLE"]
     C2 -->|No| C3{"Any user_roles rows?<br/>(ACTIVE, INACTIVE or LOCKED users)"}
     C3 -->|Yes| E409U["409 ROLE_IN_USE"]
-    C3 -->|No| T["One transaction:<br/>4. DELETE role_menus<br/>5. DELETE api_permissions WHERE permission_name = name<br/>6. DELETE roles<br/>7. audit ROLE_DELETED (before = role + menus + permissions)"]
+    C3 -->|No| T["One transaction:<br/>4. DELETE api_permissions WHERE permission_name = name<br/>(and role_menus rows left from before S15)<br/>5. DELETE roles<br/>6. Keycloak: take every menu out of the realm role<br/>(fails → transaction rolled back, 502)<br/>7. audit ROLE_DELETED (before = role + menus + permissions)"]
     T --> SY{"8. Gateway sync OK?<br/>(gateway finds no rows → deletes realm role)"}
     SY -->|Yes| OK["204 No Content"]
     SY -->|No| E502["502 KEYCLOAK_SYNC_FAILED<br/>'Role deleted. Keycloak still has realm role NAME<br/>until the next successful sync of any role.'"]
@@ -533,11 +541,14 @@ the admin is linked, their valid token gets 403 `FORBIDDEN` (B-12).
 
 ## 13. Building `/me/menus`
 
-`GET /admin/v1/me/menus` (S12, B-21). Read-only; no audit, no Keycloak call.
+`GET /admin/v1/me/menus` (S12, B-21). Read-only; no audit. Since S15 the menus come from Keycloak
+(data dictionary §8.4).
 
 ```mermaid
 flowchart TD
-    A["GET /me/menus"] --> Q["One query: menus of any of the caller's roles<br/>user_roles → role_menus → menus (DB, not the token)<br/>DISTINCT, ORDER BY sortOrder, key"]
+    A["GET /me/menus"] --> R["Caller's role names<br/>from user_roles (DB, not the token)"]
+    R --> K["Keycloak, per role: realm role of that name<br/>→ the menu ids inside it<br/>(no realm role yet → none)<br/>Each menu id once"]
+    K --> Q["All menus from Keycloak (MenuCatalog),<br/>sorted by sortOrder, key;<br/>keep the given ones"]
     Q --> N["Pass 1: each active NAV → top-level list"]
     N --> D["Pass 2: each active DETAIL → children of its NAV<br/>if that NAV is in the list; otherwise left out<br/>(parent not given, or inactive)"]
     D --> E{"Anything left?"}
@@ -548,6 +559,6 @@ flowchart TD
     style EMPTY fill:#fff3e0
 ```
 
-Both passes walk the query's sorted list, so NAVs and each NAV's children come out in sidebar order
+Both passes walk the sorted list, so NAVs and each NAV's children come out in sidebar order
 (`sortOrder`, then `key`). Roles come from the DB so a role change shows on the caller's next request
 with the same token, whichever claim path the token uses (S12, D13).
