@@ -1,7 +1,8 @@
 # cce-admin-service
 
-Backend for the CCE v2 Admin Module: users, roles, menus and API permissions, kept in step
-with Keycloak.
+Backend for the CCE v2 Admin Module: users, roles, menus and API permissions. Menus are kept in
+Keycloak; users and roles move there next (S16–S17); Postgres keeps the API permissions and the audit
+log.
 
 - Design docs: [docs/README.md](docs/README.md)
 - Full setup guide: [docs/developer-setup.md](docs/developer-setup.md)
