@@ -2,6 +2,10 @@ package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -12,13 +16,19 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
+import org.openphc.cce.admin.bootstrap.MenuSeedRunner;
 import org.openphc.cce.admin.client.KeycloakClient;
+import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.KeycloakMenus;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -28,26 +38,24 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
-import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import jakarta.persistence.EntityManager;
-
 /**
- * /admin/v1/me called the way a console calls it: a signed token, an ACTIVE local user, the real seed.
- * Each test runs in a transaction that is rolled back, so tests never see each other's rows.
+ * /admin/v1/me called the way a console calls it: a signed token, an ACTIVE local user, menus and realm roles
+ * in a real Keycloak. Keycloak can't roll back, so each test starts by emptying the tables it reads and putting
+ * the 12 default menus back.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
-@Transactional
 class MeControllerTest {
 
 	@Container
@@ -60,8 +68,8 @@ class MeControllerTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
 		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
@@ -80,15 +88,24 @@ class MeControllerTest {
 	@Autowired
 	private ObjectMapper objectMapper;
 
-	@Autowired
-	private EntityManager entityManager;
-
-	// No gateway or Keycloak in tests; /me must never call either
+	// No gateway in tests; /me and /me/menus must never call it
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
 
-	@MockitoBean
+	// The real client, watched, so a test can check that /me never calls Keycloak
+	@MockitoSpyBean
 	private KeycloakClient keycloakClient;
+
+	@BeforeEach
+	void startClean() {
+		jdbc.update("DELETE FROM audit_log");
+		jdbc.update("DELETE FROM role_menus");
+		jdbc.update("DELETE FROM user_roles");
+		jdbc.update("DELETE FROM users");
+		// SUPER_ADMIN comes from the seed and stays
+		jdbc.update("DELETE FROM roles WHERE is_system = false");
+		KeycloakMenus.resetToDefaults(keycloakClient);
+	}
 
 	// ---- GET /me ----
 
@@ -137,18 +154,28 @@ class MeControllerTest {
 	}
 
 	@Test
-	void noAuditRowAndNoKeycloakCall() throws Exception {
+	void meMakesNoKeycloakCallAndNoAuditRow() throws Exception {
 		UUID aliceId = insertUser("kc-alice", "alice", null);
 		giveRole(aliceId, insertRole("NURSE"));
-
-		linkMenu(roleId("NURSE"), "dashboard");
+		// The setup above used the client; only what /me does counts
+		clearInvocations(keycloakClient);
 
 		getMe("kc-alice").andExpect(status().isOk());
-		getMenus("kc-alice").andExpect(status().isOk()).andExpect(jsonPath("$.data[*].key").value(contains("dashboard")));
 
-		entityManager.flush();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
 		verifyNoInteractions(keycloakClient, gatewaySyncClient);
+	}
+
+	@Test
+	void menusWriteNoAuditRowAndCallNoGateway() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		giveRole(aliceId, insertRole("NURSE"));
+		linkMenu(roleId("NURSE"), "dashboard");
+
+		getMenus("kc-alice").andExpect(status().isOk()).andExpect(jsonPath("$.data[*].key").value(contains("dashboard")));
+
+		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
+		verifyNoInteractions(gatewaySyncClient);
 	}
 
 	// ---- GET /me/menus ----
@@ -303,6 +330,9 @@ class MeControllerTest {
 		linkMenu(doctor, "dashboard");
 		linkMenu(nurse, "exports");
 		giveRole(aliceId, doctor);
+		// alice exists only in our table, so Keycloak's side of the role change is skipped
+		doNothing().when(keycloakClient).assignRealmRoles(anyString(), anyList());
+		doNothing().when(keycloakClient).removeRealmRoles(anyString(), anyList());
 		// One token for the whole test; it says DOCTOR, like a token made before the change
 		String aliceToken = tokens.forUserWithClaim("kc-alice", "realm_access", Map.of("roles", List.of("DOCTOR")));
 
@@ -318,6 +348,21 @@ class MeControllerTest {
 
 		getMeWith(aliceToken).andExpect(jsonPath("$.data.roles").value(contains("DOCTOR", "NURSE")));
 		getMenusWith(aliceToken).andExpect(jsonPath("$.data[*].key").value(contains("dashboard", "exports")));
+	}
+
+	@Test
+	void roleNotInKeycloakYetAddsNoMenus() throws Exception {
+		UUID aliceId = insertUser("kc-alice", "alice", null);
+		UUID nurse = insertRole("NURSE");
+		linkMenu(nurse, "dashboard");
+		// Its gateway sync hasn't worked: no realm role, so it gives nothing
+		UUID pending = insertRoleOnlyInOurTable("PENDING_ROLE");
+		giveRole(aliceId, nurse);
+		giveRole(aliceId, pending);
+
+		getMenus("kc-alice")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data[*].key").value(contains("dashboard")));
 	}
 
 	// ---- helpers ----
@@ -347,7 +392,31 @@ class MeControllerTest {
 				keycloakId, username, username + "@x.com", facilityScope);
 	}
 
+	/**
+	 * A role in our table and its realm role in Keycloak, as gateway sync leaves them. Tests check role names, so
+	 * a realm role left by an earlier test is replaced by a fresh one without menus.
+	 */
 	private UUID insertRole(String name) {
+		deleteLeftRealmRole(name);
+		keycloakClient.createRealmRole(name, Map.of());
+		return insertRoleRow(name);
+	}
+
+	/** A role whose gateway sync hasn't worked yet: no realm role in Keycloak. */
+	private UUID insertRoleOnlyInOurTable(String name) {
+		deleteLeftRealmRole(name);
+		return insertRoleRow(name);
+	}
+
+	// Keycloak keeps realm roles between tests
+	private void deleteLeftRealmRole(String name) {
+		Optional<KeycloakRole> left = keycloakClient.findRealmRoleByName(name);
+		if (left.isPresent()) {
+			keycloakClient.deleteRealmRole(left.get().id());
+		}
+	}
+
+	private UUID insertRoleRow(String name) {
 		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id",
 				UUID.class, name, name);
 	}
@@ -361,25 +430,27 @@ class MeControllerTest {
 	}
 
 	private UUID menuId(String key) {
-		return jdbc.queryForObject("SELECT id FROM menus WHERE key = ?", UUID.class, key);
+		return UUID.fromString(KeycloakMenus.find(keycloakClient, key).id());
 	}
 
 	private void linkMenu(UUID roleId, String menuKey) {
-		jdbc.update("INSERT INTO role_menus (role_id, menu_id) SELECT ?, id FROM menus WHERE key = ?", roleId, menuKey);
+		String name = jdbc.queryForObject("SELECT name FROM roles WHERE id = ?", String.class, roleId);
+		String realmRoleId = keycloakClient.findRealmRoleByName(name).orElseThrow().id();
+		keycloakClient.addComposites(realmRoleId, List.of(menuId(menuKey).toString()));
 	}
 
 	private void insertNav(String key, int sortOrder) {
-		jdbc.update("INSERT INTO menus (key, label, path, type, sort_order) VALUES (?, ?, ?, 'NAV', ?)",
-				key, key, "/" + key, sortOrder);
+		keycloakClient.createClientRole(MenuSeedRunner.MENU_PREFIX + key, Map.of("label", key, "path", "/" + key,
+				"type", "NAV", "sortOrder", String.valueOf(sortOrder), "isActive", "true"));
 	}
 
 	private void insertDetail(String key, String parentKey, int sortOrder) {
-		jdbc.update("INSERT INTO menus (key, label, path, type, parent_id, sort_order)"
-				+ " SELECT ?, ?, ?, 'DETAIL', id, ? FROM menus WHERE key = ?",
-				key, key, "/" + key + "/:id", sortOrder, parentKey);
+		keycloakClient.createClientRole(MenuSeedRunner.MENU_PREFIX + key, Map.of("label", key, "path",
+				"/" + key + "/:id", "type", "DETAIL", "parentKey", parentKey, "sortOrder", String.valueOf(sortOrder),
+				"isActive", "true"));
 	}
 
 	private void deactivate(String menuKey) {
-		jdbc.update("UPDATE menus SET is_active = false WHERE key = ?", menuKey);
+		KeycloakMenus.setAttribute(keycloakClient, menuKey, "isActive", "false");
 	}
 }
