@@ -64,9 +64,9 @@ class PasswordResetControllerTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
+		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
 		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -150,7 +150,7 @@ class PasswordResetControllerTest {
 	@Test
 	void keycloakFailureSendsNothingAndWritesNoAudit(CapturedOutput output) throws Exception {
 		doThrow(new KeycloakException(
-				"Keycloak at http://test-keycloak: could not send the update-password email to user kc-alice: ",
+				"Keycloak at http://127.0.0.1:1: could not send the update-password email to user kc-alice: ",
 				"Failed to send execute actions email: Invalid sender address 'null'.", null))
 				.when(keycloakClient).sendUpdatePasswordEmail(anyString());
 

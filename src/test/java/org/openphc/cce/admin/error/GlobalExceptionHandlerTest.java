@@ -26,9 +26,9 @@ import org.springframework.test.web.servlet.ResultMatcher;
 
 // The JWT, Keycloak and gateway settings must have values for the app to start, even with security filters off
 @WebMvcTest(controllers = { ErrorTestController.class, HealthController.class },
-		properties = { "JWT_ISSUER=http://test-keycloak/realms/cce", "JWT_AUDIENCE=cce-admin-service",
-				"KEYCLOAK_BASE_URL=http://test-keycloak", "KEYCLOAK_CLIENT_SECRET=test-secret",
-				"GATEWAY_BASE_URL=http://test-gateway" })
+		properties = { "JWT_ISSUER=http://127.0.0.1:1/realms/cce", "JWT_AUDIENCE=cce-admin-service",
+				"KEYCLOAK_BASE_URL=http://127.0.0.1:1", "KEYCLOAK_CLIENT_SECRET=test-secret",
+				"GATEWAY_BASE_URL=http://127.0.0.1:2" })
 // Security filters off: this test checks only error handling; security is tested in TokenCheckTest
 @AutoConfigureMockMvc(addFilters = false)
 @ExtendWith(OutputCaptureExtension.class)
@@ -103,8 +103,19 @@ class GlobalExceptionHandlerTest {
 	void gatewaySyncFailureNobodyCaughtIs502WithTheReason() throws Exception {
 		mockMvc.perform(get("/test/gateway-sync"))
 				.andExpect(status().isBadGateway())
-				.andExpect(error("KEYCLOAK_SYNC_FAILED", "Gateway not reachable at http://test-gateway."))
+				.andExpect(error("KEYCLOAK_SYNC_FAILED", "Gateway not reachable at http://127.0.0.1:2."))
 				.andExpect(noSpringDefaultKeys());
+	}
+
+	@Test
+	void keycloakFailureNobodyCaughtIs502WithOnlyTheReason(CapturedOutput output) throws Exception {
+		mockMvc.perform(get("/test/keycloak"))
+				.andExpect(status().isBadGateway())
+				// Keycloak's address and the step stay out of the answer
+				.andExpect(error("KEYCLOAK_SYNC_FAILED", "Keycloak error: Connection refused."))
+				.andExpect(noSpringDefaultKeys());
+		assertThat(output).contains("WARN")
+				.contains("Keycloak at http://127.0.0.1:1: could not list client roles: Connection refused");
 	}
 
 	@Test

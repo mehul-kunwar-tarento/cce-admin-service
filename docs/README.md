@@ -1,7 +1,8 @@
 # cce-admin-service — Design Docs
 
-Backend for the CCE v2 Admin Module: users, roles, menus and API permissions, kept in step
-with Keycloak.
+Backend for the CCE v2 Admin Module: users, roles, menus and API permissions. Menus are kept in
+Keycloak; users and roles move there next (S16–S17); Postgres keeps the API permissions and the audit
+log.
 
 ## Documentation
 
@@ -46,15 +47,16 @@ evidence behind each one.
 | D7 | Resolved | `last_login_at` is taken from the token's `auth_time` by the security filter when it is newer; it never blocks a request and writes no audit row |
 | D8 | Resolved | A change that succeeds in Keycloak but not in the DB (or the reverse) → 502, an ERROR log line and a `*_FAILED` audit row. Create user is undone once (the new Keycloak account is deleted); other cases are fixed by hand, with the DB as the source of truth |
 | D9 | Resolved | A role's name can never change. `PUT /roles/{id}` with the same name is fine, a different name → 400; a system role → 409 first |
-| D10 | Resolved | A role can be deleted only when no user holds it (INACTIVE users count). Its menus and permission rows go in the same transaction, then sync; if the sync fails, the next successful sync of any role cleans Keycloak |
+| D10 | Resolved | A role can be deleted only when no user holds it (INACTIVE users count). Its permission rows go in the same transaction and its menus are taken out of its Keycloak realm role before the commit, then sync; if the sync fails, the next successful sync of any role cleans Keycloak |
 | D11 | Resolved | `permission_name` = the role's name (a job role). Rows with other names, such as `COLLECTOR_EVENTS_WRITE`, are never read or changed; a new role can't take a name already used there (409) |
 | D12 | Resolved | Every error is `{error:{code,message}}`. Four codes added to the PRD's list (`NOT_FOUND`, `METHOD_NOT_ALLOWED`, `UNSUPPORTED_MEDIA_TYPE`, `INTERNAL_ERROR`). A 500 carries a reference id that is also on the ERROR log line; internal details never reach the caller |
 | D13 | **Open** (Q4) | Keycloak realm roles (PRD) or client roles (the deployed gateway)? Working default: realm roles. Must be answered before the dev deploy (iteration 2) |
 | D14 | Resolved | Compared with Jay's data dictionary (PR #1) on 2026-11-19: our tables and the 12 menus (taken from `cce-insights-ui`) are kept; one index, `role_menus(menu_id)`, taken from his |
+| D15 | Resolved | Keycloak is the store for users, roles and menus; Postgres keeps only `api_permissions` and `audit_log`. Menus are roles `menu:<key>` of client `cce-admin-service`, a role's menus are composites of its realm role, and entries this service manages carry `cceAdmin=true`. Keycloak is the source of truth; changes are written there first and audited after. Moved one piece per sub-task (S14–S19); the old tables go in S19 |
 
 ### Sub-tasks
 
-Built in this order (PRD milestones in brackets). Only S0 is built so far.
+Built in this order (PRD milestones in brackets). S0–S15 are built; S16–S19 are planned.
 
 | # | Sub-task |
 |---|----------|
@@ -74,3 +76,9 @@ Built in this order (PRD milestones in brackets). Only S0 is built so far.
 | S11 | Role → permissions + gateway sync (B4) |
 | S12 | Current user: `/me`, `/me/menus` (B5) |
 | S13 | End-to-end run of the PRD scenarios through a local gateway (E2E) |
+| S14 | Keycloak groundwork: user profile fields, service-account roles, Keycloak client calls, real Keycloak in tests (D15) — done |
+| S15 | Menus and role → menus in Keycloak (D15) — done |
+| S16 | Roles in Keycloak (D15) — planned |
+| S17 | Users in Keycloak (D15) — planned |
+| S18 | Security, `/me`, audit actor without our user table (D15) — planned |
+| S19 | Drop the old tables (D15) — planned |

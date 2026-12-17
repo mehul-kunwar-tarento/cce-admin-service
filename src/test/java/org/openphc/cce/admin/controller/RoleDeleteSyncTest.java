@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.GatewaySyncException;
+import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.repository.UserRoleRepository;
 import org.openphc.cce.admin.security.TestTokens;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -63,9 +64,9 @@ class RoleDeleteSyncTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
+		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
 		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -85,6 +86,10 @@ class RoleDeleteSyncTest {
 
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
+
+	// No Keycloak in this test: with nothing stubbed the role has no realm role, so its delete has no menus to take out
+	@MockitoBean
+	private KeycloakClient keycloakClient;
 
 	// The real repository, so a test can make the "anyone holds it?" check miss
 	@MockitoSpyBean
@@ -127,7 +132,7 @@ class RoleDeleteSyncTest {
 
 	@Test
 	void failedSyncIs502AndTheDeleteStays() throws Exception {
-		doThrow(new GatewaySyncException("Gateway not reachable at http://test-gateway."))
+		doThrow(new GatewaySyncException("Gateway not reachable at http://127.0.0.1:2."))
 				.when(gatewaySyncClient).sync(any(UUID.class));
 
 		mockMvc.perform(deleteRole())

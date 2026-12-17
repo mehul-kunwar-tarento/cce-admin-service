@@ -13,7 +13,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -26,7 +25,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.audit.AuditAction;
 import org.openphc.cce.admin.audit.AuditAssert;
+import org.openphc.cce.admin.bootstrap.MenuSeedRunner;
+import org.openphc.cce.admin.client.KeycloakClient;
+import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.KeycloakMenus;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -38,23 +42,20 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
-import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import jakarta.persistence.EntityManager;
-
 /**
- * /admin/v1/menus called the way a client calls it: a signed token, an ACTIVE local user, the real
- * seed. Each test runs in a transaction that is rolled back, so tests never see each other's rows.
+ * /admin/v1/menus called the way a client calls it: a signed token, an ACTIVE local user, menus in a real
+ * Keycloak. Keycloak can't roll back, and audit rows are written in a transaction of their own, so each test
+ * starts by emptying the tables it reads and putting the 12 default menus back.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
-@Transactional
 class MenuControllerTest {
 
 	@Container
@@ -67,9 +68,9 @@ class MenuControllerTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -88,12 +89,19 @@ class MenuControllerTest {
 	private ObjectMapper objectMapper;
 
 	@Autowired
-	private EntityManager entityManager;
+	private KeycloakClient keycloakClient;
 
 	@BeforeEach
-	void insertAdmin() {
+	void startClean() {
+		jdbc.update("DELETE FROM audit_log");
+		jdbc.update("DELETE FROM role_menus");
+		jdbc.update("DELETE FROM user_roles");
+		jdbc.update("DELETE FROM users");
+		// SUPER_ADMIN comes from the seed and stays
+		jdbc.update("DELETE FROM roles WHERE is_system = false");
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
+		KeycloakMenus.resetToDefaults(keycloakClient);
 	}
 
 	// ---- GET /menus ----
@@ -116,7 +124,7 @@ class MenuControllerTest {
 
 	@Test
 	void inactiveMenusAreListed() throws Exception {
-		jdbc.update("UPDATE menus SET is_active = false WHERE key = 'events'");
+		KeycloakMenus.setAttribute(keycloakClient, "events", "isActive", "false");
 
 		getMenus()
 				.andExpect(status().isOk())
@@ -142,8 +150,8 @@ class MenuControllerTest {
 
 	@Test
 	void nodeHasEveryField() throws Exception {
-		UUID patientsId = jdbc.queryForObject("SELECT id FROM menus WHERE key = 'patients'", UUID.class);
-		UUID patientDetailId = jdbc.queryForObject("SELECT id FROM menus WHERE key = 'patient-detail'", UUID.class);
+		UUID patientsId = menuId("patients");
+		UUID patientDetailId = menuId("patient-detail");
 
 		// Patients is the 6th NAV; its only child is the patient detail page
 		getMenus()
@@ -178,11 +186,11 @@ class MenuControllerTest {
 				.andExpect(jsonPath("$.data.children").value(empty()))
 				.andReturn().getResponse().getContentAsString();
 		String id = objectMapper.readTree(body).path("data").path("id").asText();
-		sendPendingWrites();
 
-		Integer rows = jdbc.queryForObject("SELECT count(*) FROM menus WHERE id = ?::uuid AND key = 'reports'",
-				Integer.class, id);
-		assertThat(rows).isEqualTo(1);
+		KeycloakRole saved = KeycloakMenus.find(keycloakClient, "reports");
+		assertThat(saved.id()).isEqualTo(id);
+		assertThat(saved.attributes()).isEqualTo(Map.of("label", "Reports", "path", "/reports", "icon",
+				"DocumentIcon", "type", "NAV", "sortOrder", "110", "isActive", "true"));
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.MENU_CREATED, id);
 		Map<String, Object> audit = jdbc.queryForMap("SELECT entity_type, actor_username, before,"
 				+ " after ->> 'key' AS after_key, after ->> 'sortOrder' AS after_sort FROM audit_log WHERE entity_id = ?", id);
@@ -236,9 +244,7 @@ class MenuControllerTest {
 		postMenu(body)
 				.andExpect(status().isCreated())
 				.andExpect(jsonPath("$.data.icon").value(nullValue()));
-		sendPendingWrites();
-		String icon = jdbc.queryForObject("SELECT icon FROM menus WHERE key = 'reports'", String.class);
-		assertThat(icon).isNull();
+		assertThat(KeycloakMenus.find(keycloakClient, "reports").attributes()).doesNotContainKey("icon");
 	}
 
 	// ---- POST /menus: rejected by the shape checks ----
@@ -315,9 +321,8 @@ class MenuControllerTest {
 				.andExpect(content().json("{\"error\":{\"code\":\"DUPLICATE_MENU_KEY\","
 						+ "\"message\":\"A menu with key 'dashboard' already exists.\"}}", JsonCompareMode.STRICT));
 
-		Integer menus = jdbc.queryForObject("SELECT count(*) FROM menus", Integer.class);
 		Integer auditRows = jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class);
-		assertThat(menus).isEqualTo(12);
+		assertThat(KeycloakMenus.count(keycloakClient)).isEqualTo(12);
 		assertThat(auditRows).isZero();
 	}
 
@@ -353,7 +358,6 @@ class MenuControllerTest {
 	@Test
 	void changingTheLabelIs200WithBeforeAndAfter() throws Exception {
 		UUID eventsId = menuId("events");
-		Timestamp updatedAtBefore = updatedAt(eventsId);
 		Map<String, Object> body = currentBody("events");
 		body.put("label", "Event stream");
 
@@ -363,7 +367,6 @@ class MenuControllerTest {
 				.andExpect(jsonPath("$.data.key").value("events"))
 				.andExpect(jsonPath("$.data.label").value("Event stream"))
 				.andExpect(jsonPath("$.data.sortOrder").value(80));
-		sendPendingWrites();
 
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.MENU_UPDATED, eventsId.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT entity_type, before ->> 'label' AS before_label,"
@@ -373,7 +376,7 @@ class MenuControllerTest {
 		assertThat(audit.get("before_label")).isEqualTo("Events");
 		assertThat(audit.get("after_label")).isEqualTo("Event stream");
 		assertThat(audit.get("after_path")).as("unchanged fields are in after too").isEqualTo("/events");
-		assertThat(updatedAt(eventsId)).isAfter(updatedAtBefore);
+		assertThat(KeycloakMenus.find(keycloakClient, "events").attributes()).containsEntry("label", "Event stream");
 	}
 
 	@Test
@@ -394,7 +397,6 @@ class MenuControllerTest {
 			putMenu(eventsId, body)
 					.andExpect(status().isOk())
 					.andExpect(jsonPath("$.data." + change.getKey()).value(change.getValue()));
-			sendPendingWrites();
 
 			expectedRows++;
 			Integer rows = jdbc.queryForObject("SELECT count(*) FROM audit_log WHERE action = 'MENU_UPDATED'",
@@ -406,16 +408,15 @@ class MenuControllerTest {
 	@Test
 	void sameValuesWriteNothing() throws Exception {
 		UUID eventsId = menuId("events");
-		Timestamp updatedAtBefore = updatedAt(eventsId);
+		KeycloakRole before = KeycloakMenus.find(keycloakClient, "events");
 
 		putMenu(eventsId, currentBody("events"))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.label").value("Events"));
-		sendPendingWrites();
 
 		Integer auditRows = jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class);
 		assertThat(auditRows).isZero();
-		assertThat(updatedAt(eventsId)).isEqualTo(updatedAtBefore);
+		assertThat(KeycloakMenus.find(keycloakClient, "events")).isEqualTo(before);
 	}
 
 	@Test
@@ -540,21 +541,22 @@ class MenuControllerTest {
 	void deletingADetailIs204WithItsLinksGone() throws Exception {
 		UUID patientDetailId = menuId("patient-detail");
 		UUID dashboardId = menuId("dashboard");
-		UUID roleA = insertRole("ROLE_A");
-		UUID roleB = insertRole("ROLE_B");
-		linkRoleToMenu(roleA, patientDetailId);
-		linkRoleToMenu(roleB, patientDetailId);
-		linkRoleToMenu(roleA, dashboardId);
+		String roleAName = uniqueRoleName();
+		String roleBName = uniqueRoleName();
+		UUID roleA = insertRole(roleAName);
+		UUID roleB = insertRole(roleBName);
+		linkRoleToMenu(roleAName, patientDetailId);
+		linkRoleToMenu(roleBName, patientDetailId);
+		linkRoleToMenu(roleAName, dashboardId);
 
 		deleteMenu(patientDetailId)
 				.andExpect(status().isNoContent())
 				.andExpect(content().string(""));
-		sendPendingWrites();
 
-		assertThat(count("SELECT count(*) FROM menus WHERE id = '" + patientDetailId + "'")).isZero();
-		assertThat(count("SELECT count(*) FROM role_menus WHERE menu_id = '" + patientDetailId + "'")).isZero();
-		assertThat(count("SELECT count(*) FROM role_menus WHERE menu_id = '" + dashboardId + "'"))
-				.as("other menus' links are untouched").isEqualTo(1);
+		assertThat(keycloakClient.findClientRoleById(patientDetailId.toString())).isEmpty();
+		assertThat(menusOfRole(roleBName)).isEmpty();
+		assertThat(menusOfRole(roleAName)).as("other menus' links are untouched")
+				.containsExactly(dashboardId.toString());
 
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.MENU_DELETED, patientDetailId.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT entity_type, before -> 'menu' ->> 'key' AS menu_key,"
@@ -574,9 +576,8 @@ class MenuControllerTest {
 		UUID eventsId = menuId("events");
 
 		deleteMenu(eventsId).andExpect(status().isNoContent());
-		sendPendingWrites();
 
-		assertThat(count("SELECT count(*) FROM menus")).isEqualTo(11);
+		assertThat(KeycloakMenus.count(keycloakClient)).isEqualTo(11);
 		String roleIds = jdbc.queryForObject("SELECT before ->> 'roleIds' FROM audit_log WHERE entity_id = ?",
 				String.class, eventsId.toString());
 		assertThat(roleIds).isEqualTo("[]");
@@ -588,9 +589,8 @@ class MenuControllerTest {
 				.andExpect(status().isBadRequest())
 				.andExpect(content().json(errorJson("VALIDATION_ERROR", "'compliance' still has DETAIL menus under it."
 						+ " Delete or move its DETAIL menus first. Nothing was deleted."), JsonCompareMode.STRICT));
-		sendPendingWrites();
 
-		assertThat(count("SELECT count(*) FROM menus")).isEqualTo(12);
+		assertThat(KeycloakMenus.count(keycloakClient)).isEqualTo(12);
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 	}
 
@@ -606,9 +606,8 @@ class MenuControllerTest {
 	void navCanBeDeletedOnceItsChildrenAreGone() throws Exception {
 		deleteMenu(menuId("patient-detail")).andExpect(status().isNoContent());
 		deleteMenu(menuId("patients")).andExpect(status().isNoContent());
-		sendPendingWrites();
 
-		assertThat(count("SELECT count(*) FROM menus")).isEqualTo(10);
+		assertThat(KeycloakMenus.count(keycloakClient)).isEqualTo(10);
 		assertThat(count("SELECT count(*) FROM audit_log WHERE action = 'MENU_DELETED'")).isEqualTo(2);
 	}
 
@@ -630,13 +629,26 @@ class MenuControllerTest {
 				.header("Authorization", "Bearer " + tokens.forUser("kc-admin")));
 	}
 
+	/** A role in our table and its realm role in Keycloak, with the same name, as gateway sync leaves them. */
 	private UUID insertRole(String name) {
+		keycloakClient.createRealmRole(name, Map.of());
 		return jdbc.queryForObject("INSERT INTO roles (name, display_name, is_system) VALUES (?, ?, false) RETURNING id",
 				UUID.class, name, name);
 	}
 
-	private void linkRoleToMenu(UUID roleId, UUID menuId) {
-		jdbc.update("INSERT INTO role_menus (role_id, menu_id) VALUES (?, ?)", roleId, menuId);
+	/** Keycloak keeps realm roles between tests, so each test's roles get names of their own. */
+	private String uniqueRoleName() {
+		return "ROLE_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+	}
+
+	private void linkRoleToMenu(String roleName, UUID menuId) {
+		String realmRoleId = keycloakClient.findRealmRoleByName(roleName).orElseThrow().id();
+		keycloakClient.addComposites(realmRoleId, List.of(menuId.toString()));
+	}
+
+	private List<String> menusOfRole(String roleName) {
+		String realmRoleId = keycloakClient.findRealmRoleByName(roleName).orElseThrow().id();
+		return keycloakClient.listCompositeClientRoleIds(realmRoleId);
 	}
 
 	private int count(String sql) {
@@ -650,41 +662,35 @@ class MenuControllerTest {
 				.content(objectMapper.writeValueAsString(body)));
 	}
 
-	/** 400 VALIDATION_ERROR with exactly this message; the menu row is unchanged and no audit row is written. */
+	/** 400 VALIDATION_ERROR with exactly this message; the menu is unchanged and no audit row is written. */
 	private void expectPutRejected(String key, Map<String, Object> body, String message) throws Exception {
 		UUID id = menuId(key);
-		Map<String, Object> rowBefore = jdbc.queryForMap("SELECT * FROM menus WHERE id = ?", id);
+		KeycloakRole before = KeycloakMenus.find(keycloakClient, key);
 
 		putMenu(id, body)
 				.andExpect(status().isBadRequest())
 				.andExpect(content().json(errorJson("VALIDATION_ERROR", message), JsonCompareMode.STRICT));
-		sendPendingWrites();
 
-		Map<String, Object> rowAfter = jdbc.queryForMap("SELECT * FROM menus WHERE id = ?", id);
 		Integer auditRows = jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class);
-		assertThat(rowAfter).isEqualTo(rowBefore);
+		assertThat(KeycloakMenus.find(keycloakClient, key)).isEqualTo(before);
 		assertThat(auditRows).isZero();
 	}
 
 	/** The menu as it is now, as a complete PUT body; tests change fields from it. */
 	private Map<String, Object> currentBody(String key) {
-		Map<String, Object> row = jdbc.queryForMap("SELECT * FROM menus WHERE key = ?", key);
+		Map<String, String> attributes = KeycloakMenus.find(keycloakClient, key).attributes();
 		Map<String, Object> body = new LinkedHashMap<>();
-		body.put("key", row.get("key"));
-		body.put("label", row.get("label"));
-		body.put("path", row.get("path"));
-		body.put("icon", row.get("icon"));
-		body.put("type", row.get("type"));
-		if (row.get("parent_id") != null) {
-			body.put("parentId", row.get("parent_id").toString());
+		body.put("key", key);
+		body.put("label", attributes.get("label"));
+		body.put("path", attributes.get("path"));
+		body.put("icon", attributes.get("icon"));
+		body.put("type", attributes.get("type"));
+		if (attributes.get("parentKey") != null) {
+			body.put("parentId", menuId(attributes.get("parentKey")).toString());
 		}
-		body.put("sortOrder", row.get("sort_order"));
-		body.put("isActive", row.get("is_active"));
+		body.put("sortOrder", Integer.parseInt(attributes.get("sortOrder")));
+		body.put("isActive", Boolean.parseBoolean(attributes.get("isActive")));
 		return body;
-	}
-
-	private Timestamp updatedAt(UUID id) {
-		return jdbc.queryForObject("SELECT updated_at FROM menus WHERE id = ?", Timestamp.class, id);
 	}
 
 	private String errorJson(String code, String message) throws Exception {
@@ -699,9 +705,8 @@ class MenuControllerTest {
 				.andExpect(status().isBadRequest())
 				.andExpect(content().json(expected, JsonCompareMode.STRICT));
 
-		Integer menus = jdbc.queryForObject("SELECT count(*) FROM menus", Integer.class);
 		Integer auditRows = jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class);
-		assertThat(menus).as("the 12 seed menus only").isEqualTo(12);
+		assertThat(KeycloakMenus.count(keycloakClient)).as("the 12 default menus only").isEqualTo(12);
 		assertThat(auditRows).isZero();
 	}
 
@@ -732,17 +737,12 @@ class MenuControllerTest {
 		return body;
 	}
 
-	/** The test's transaction never commits, so plain SQL sees Hibernate's queued writes only after a flush. */
-	private void sendPendingWrites() {
-		entityManager.flush();
-	}
-
 	private UUID menuId(String key) {
-		return jdbc.queryForObject("SELECT id FROM menus WHERE key = ?", UUID.class, key);
+		return UUID.fromString(KeycloakMenus.find(keycloakClient, key).id());
 	}
 
 	private void insertNav(String key, int sortOrder) {
-		jdbc.update("INSERT INTO menus (key, label, path, type, sort_order) VALUES (?, ?, ?, 'NAV', ?)",
-				key, key, "/" + key, sortOrder);
+		keycloakClient.createClientRole(MenuSeedRunner.MENU_PREFIX + key, Map.of("label", key, "path", "/" + key,
+				"type", "NAV", "sortOrder", String.valueOf(sortOrder), "isActive", "true"));
 	}
 }

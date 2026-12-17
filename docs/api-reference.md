@@ -184,7 +184,8 @@ The menu tree for the union of the caller's roles (B-21). A console builds its s
 
 | Rule | Source |
 |------|--------|
-| Union of the menus of all the caller's roles; each menu once | B-21 |
+| Union of the menus of all the caller's roles; each menu once. Roles from our table; their menus from Keycloak, inside the realm role of the same name (S15) | B-21 |
+| A role whose realm role isn't in Keycloak yet adds no menus | S15 |
 | `DETAIL` items nested under their `NAV` parent in `children` | B-21 |
 | Sorted by `sortOrder`, then `key`, both for the NAV list and inside each `children` | B-21, S12 rule e |
 | Inactive menus not returned; an inactive NAV hides its DETAIL children too | B-21, S12 rule c |
@@ -234,8 +235,9 @@ union then shows that role's menus.
 }
 ```
 
-Menu keys, labels and icon values come from the S2 seed (D14 working default; icon = Heroicon
-name from `cce-insights-ui` `Sidebar.tsx`). Exact seed values: data dictionary §2.1.
+Menu keys, labels and icon values come from the default menus (D14 working default; icon = Heroicon
+name from `cce-insights-ui` `Sidebar.tsx`), created in Keycloak at startup since S15. Exact values:
+data dictionary §2.1; how a menu is kept in Keycloak: data dictionary §8.4.
 
 ---
 
@@ -537,10 +539,10 @@ Checks (read only, first failure stops):
  3. Any user_roles rows (ACTIVE, INACTIVE or LOCKED)?    yes → 409 ROLE_IN_USE
 
 Write (one DB transaction):
- 4. delete role_menus for the role
- 5. delete api_permissions WHERE permission_name = role name
- 6. delete the role       (a user got the role in between → fk_user_roles_role → 409 ROLE_IN_USE, nothing deleted)
- 7. audit ROLE_DELETED, before = {role, menus (keys), permissions}
+ 4. delete api_permissions WHERE permission_name = role name (and any role_menus rows left from before S15)
+ 5. delete the role       (a user got the role in between → fk_user_roles_role → 409 ROLE_IN_USE, nothing deleted)
+ 6. take every menu out of the realm role in Keycloak (a failure rolls 4–5 back → 502)
+ 7. audit ROLE_DELETED, before = {role, menus (keys, read from Keycloak), permissions}
 
 After commit:
  8. Gateway sync → gateway deletes realm role <NAME> in Keycloak
@@ -562,12 +564,14 @@ remove the role from them.
 
 ### 3.5 Role → menus
 
-Role → menu is a soft control: no Keycloak or gateway call (S7).
+Role → menu is a soft control: no gateway call (S7). Since S15 a role's menus are kept in Keycloak,
+inside the realm role that has the role's name (data dictionary §8.4).
 
 #### GET /roles/{id}/menus
 
 **Response 200:** a flat list of `{id, key, label, type, parentId}`, in sidebar order (`sortOrder`,
-then `key`). A role without menus → `data: []`.
+then `key`). A role without menus → `data: []`, and so does a role whose realm role isn't in Keycloak yet
+(its gateway sync failed).
 
 ```json
 {
@@ -582,6 +586,7 @@ then `key`). A role without menus → `data: []`.
 |--------|------|------|
 | 400 | `VALIDATION_ERROR` | `id` is not a UUID |
 | 404 | `ROLE_NOT_FOUND` | Unknown role |
+| 502 | `KEYCLOAK_SYNC_FAILED` | Keycloak can't be reached: `Keycloak error: <reason>.` |
 
 #### PUT /roles/{id}/menus
 
@@ -595,9 +600,10 @@ then `key`). A role without menus → `data: []`.
 | Inactive menus | Can be assigned; `/me/menus` hides them |
 | DETAIL without its NAV parent | Saved, with a warning in `data.warnings` (B-41). The warning is shown on every save while it holds, also when nothing changed |
 | System role | 409 `SYSTEM_ROLE_IMMUTABLE` |
-| Only the difference is written | Links that stay keep their `created_at` |
+| Only the difference is written | New menus are added to the realm role first, then the old ones are taken out; menus that stay are not touched |
+| Role not in Keycloak yet | 502 — its realm role is created by the gateway sync; retry `POST /roles/{id}/sync`, then save again. Nothing changed |
 | Same save sent twice at once (double click) | The role row is locked for the save, so the second waits, finds the same set and answers `200` without an audit row |
-| Two admins at once (known, accepted) | A save racing a delete of the same role, or a delete of one of its menus, can answer `500`; repeating the request gives the right answer |
+| Two admins at once (known, accepted) | A save racing a delete of the same role can answer `500`, and one racing a delete of one of its menus `502`; repeating the request gives the right answer |
 
 **Check order** (first failure stops; nothing is written until all pass):
 
@@ -606,8 +612,9 @@ then `key`). A role without menus → `data: []`.
 1. Role exists?                                        no  → 404 ROLE_NOT_FOUND
 2. System role?                                        yes → 409 SYSTEM_ROLE_IMMUTABLE (even with unknown ids)
 3. Every menu id exists?                               no  → 400 VALIDATION_ERROR naming them
-4. Same set as now?                                    yes → 200, nothing written, no audit
-5. Delete removed links, insert new ones, audit ROLE_MENUS_UPDATED → 200
+4. Realm role in Keycloak?                             no  → 502 KEYCLOAK_SYNC_FAILED, nothing changed
+5. Same set as now?                                    yes → 200, nothing written, no audit
+6. Add new menus to the realm role, take out removed ones, audit ROLE_MENUS_UPDATED → 200
 ```
 
 The reply's `menus` are the saved set in sidebar order (as `GET`).
@@ -634,6 +641,9 @@ The reply's `menus` are the saved set in sidebar order (as `GET`).
 | 400 | `VALIDATION_ERROR` | `menuIds` missing or containing `null`; an item or the URL `id` not a UUID; unknown menu id (the message names the ids) |
 | 404 | `ROLE_NOT_FOUND` | Unknown role |
 | 409 | `SYSTEM_ROLE_IMMUTABLE` | System role |
+| 502 | `KEYCLOAK_SYNC_FAILED` | `Role not in Keycloak yet. Retry POST /admin/v1/roles/<id>/sync, then save the menus again. Nothing was changed.` |
+| 502 | `KEYCLOAK_SYNC_FAILED` | Adding worked but taking out failed: `Menus only partly saved: …` (or `Menus not changed: …` when nothing was added); save the same list again |
+| 502 | `KEYCLOAK_SYNC_FAILED` | Keycloak can't be reached: `Keycloak error: <reason>.` |
 
 ---
 
@@ -752,7 +762,9 @@ role's.
 ### 3.7 Menus
 
 The catalog of `cce-insights-ui` screens (B-44, S5). There is no `GET /menus/{id}` (not in the
-PRD API table).
+PRD API table). Since S15 each menu is a role of this service's Keycloak client named `menu:<key>`,
+and its `id` is that role's id (data dictionary §8.4). Any of these calls answers **502
+`KEYCLOAK_SYNC_FAILED`** `Keycloak error: <reason>.` when Keycloak can't be reached.
 
 #### GET /menus
 
@@ -783,7 +795,7 @@ Each node: `id`, `key`, `label`, `path`, `icon` (null if none), `type`, `parentI
 |--------|------|------|
 | 201 | — | Created; body = the menu (`children: []`); audit `MENU_CREATED` |
 | 400 | `VALIDATION_ERROR` | Missing, blank or too long text; missing `type` or `sortOrder`; bad key format; DETAIL without parent; NAV with parent; unknown `parentId`; parent is a DETAIL |
-| 409 | `DUPLICATE_MENU_KEY` | Key exists (also when two requests race: one 201, one 409, never 500) |
+| 409 | `DUPLICATE_MENU_KEY` | Key exists (also when two requests race: one 201, the others 409, never 500 — also when Keycloak answers the loser with an error instead of its own 409) |
 
 #### PUT /menus/{id}
 
@@ -791,7 +803,7 @@ Change label, path, icon, sortOrder, isActive (and parent / type within the rule
 
 The body is the **complete** new version of the menu, with the same fields and rules as `POST`, except:
 `isActive` is required, and a left-out `icon` or `parentId` means none (there is no "keep the old
-value"). Sending the same values as now → `200`, nothing written, no audit row, `updated_at` unchanged.
+value"). Sending the same values as now → `200`, nothing written, no audit row.
 The response is the edited menu itself, so `children` is always `[]`; read the tree with `GET /menus`.
 
 Check order (first failure stops; nothing is written until all pass): shape checks → menu exists →
@@ -806,7 +818,7 @@ with DETAIL menus under it does not become a DETAIL.
 
 #### DELETE /menus/{id}
 
-Deletes the menu and its `role_menus` rows (B-44).
+Deletes the menu; Keycloak also takes it out of every role that had it (B-44).
 
 | Status | Code | When |
 |--------|------|------|

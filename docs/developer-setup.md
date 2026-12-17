@@ -278,6 +278,10 @@ What happens at startup:
 2. `BootstrapAdminRunner` looks up `BOOTSTRAP_ADMIN_USERNAME` (locally `superadmin`) in Keycloak
    and links it as the first local SUPER_ADMIN (S2a). If it can't, it logs an ERROR and the
    service keeps running.
+3. `MenuSeedRunner` creates in Keycloak the default menus it doesn't have yet, as roles
+   `menu:<key>` of client `cce-admin-service` (S15), and logs `menus seeded: created N, already there M`.
+   Menus already there are never changed. If Keycloak is down it logs an ERROR, keeps running, and
+   tries again on the next start. Turned off by `cce.keycloak.seed-menus: false` (only the tests do).
 
 Until `superadmin` is linked, its valid token gets 403 `FORBIDDEN` — the service only accepts
 local ACTIVE users (B-12).
@@ -388,11 +392,13 @@ minutes, then repeat (S2a).
 
 | Kind | How | Sub-task |
 |------|-----|----------|
-| Service-layer tests | `KeycloakClient` and `GatewaySyncClient` mocked, so "Keycloak worked, DB failed" can be tested without a real Keycloak (PRD §9 "Testability") | S2a onwards |
+| Service-layer tests | `KeycloakClient` and `GatewaySyncClient` mocked, so "Keycloak worked, DB failed" can be tested without a real Keycloak (PRD §9 "Testability"); user and role tests still work this way | S2a onwards |
 | Migration tests | `MigrationTest` runs Flyway on a Testcontainers Postgres; `MigrationOverGatewayTableTest` loads the gateway's seed first, then migrates twice — **Docker must be running** | S2 |
 | Gateway client test | `HttpGatewaySyncClientTest`: WireMock plays the gateway: 200 / 200 not JSON / 206 / 500 / 404 / refused / timeout | S6a |
 | Audit assertion | `AuditAssert.exactlyOneRow(jdbc, action, entityId)`: every mutating endpoint has a test that asserts exactly one `audit_log` row (B-50) | S4 onwards |
 | Error-handler / security tests | Test-only controllers under `src/test` | S1, S3 |
+| Keycloak-backed tests | A real Keycloak 26.5.4 in Docker (`support/KeycloakTestContainer`), loaded with `local/keycloak/cce-realm-local.json`, started once and shared by every test class (about 15 s). Used by the `KeycloakClient*Test` classes, the user-profile test, the menu seed, and the menu, role-menu and `/me` controller tests. Keycloak can't roll back, so those tests don't use `@Transactional`: each starts by clearing the tables it reads and calling `KeycloakMenus.resetToDefaults` — **Docker must be running** | S14, S15 |
+| Addresses never called | Tests that need a Keycloak or gateway address they don't call use `http://127.0.0.1:1` / `:2` (refused at once), never a made-up host name: some networks' DNS answers any name. The startup menu seed is off in Spring tests (`src/test/resources/config/application.properties`) | S15 |
 | End-to-end scenarios | `src/e2e`, run with `./gradlew e2e` (below) | S13 |
 
 Every acceptance criterion in SPEC §4 names the test that proves it.
@@ -438,6 +444,9 @@ tokens have `auth_time` like real ones.
 | Service won't start, error names `DB_URL`, `JWT_ISSUER` or `JWT_AUDIENCE` | Started without the `local` profile. Use `SPRING_PROFILES_ACTIVE=local` |
 | `superadmin`'s token gets 403 `FORBIDDEN` (planned, S2a / S3) | Not linked yet. Check the startup log for the bootstrap ERROR (`create superadmin in Keycloak first`, missing `SUPER_ADMIN` role, no email) and that `BOOTSTRAP_ADMIN_USERNAME` is set; fix, then restart the service. After a Keycloak reset, `superadmin` has a new id — reset the DB too |
 | Creating or deleting a role, or saving permissions, returns 502 `Gateway not reachable at http://localhost:8095` | No gateway on 8095. The DB change is saved. Start the stand-in (§10.1) or the real gateway (§10.2); then, for a role that exists, call `POST /admin/v1/roles/{id}/sync` (S11) |
+| `/menus` empty, or `menus seeded` missing from the startup log | Keycloak was down at startup (look for `Default menus not seeded`): start it, then restart the service. Or Keycloak still has the realm from before S14: its service account can't create roles. Reset as for a changed realm file (above) |
+| `/menus`, `/roles/{id}/menus` or `/me/menus` return 502 `Keycloak error: …` | Keycloak can't be reached, or (`HTTP 403` in the reason) the realm predates S14's service-account roles: reset it |
+| `PUT /roles/{id}/menus` returns 502 `Role not in Keycloak yet` | The role was created while the gateway was down, so its realm role doesn't exist. Start the gateway, `POST /admin/v1/roles/{id}/sync`, save again |
 | Reset password returns 502 locally | Mailpit is not running (`docker compose up -d`), or this Keycloak predates the mail settings: run `./local/setup-admin-ui.sh`. The email itself is at <http://localhost:8025> |
 | Every call gets 401 `Missing or invalid token.` | No token, an expired one, one from another realm (`iss`), or one not meant for this service (`aud` without `cce-admin-service`). Get a fresh one with `get-token.sh`; the reason is in the DEBUG log of `JsonAuthEntryPoint` |
 | `start-gateway.sh`: `something already listens on :8095` | The stand-in or a gateway is running. `ss -ltnp 'sport = :8095'` → `kill <pid>`, then start again |

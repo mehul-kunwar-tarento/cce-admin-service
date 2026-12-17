@@ -2,6 +2,10 @@ package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -12,7 +16,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.sql.Timestamp;
 import java.util.Map;
 import java.util.UUID;
 
@@ -22,8 +25,11 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.audit.AuditAction;
 import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.GatewaySyncClient;
+import org.openphc.cce.admin.bootstrap.MenuSeedRunner;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.KeycloakMenus;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -33,26 +39,24 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
-import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import jakarta.persistence.EntityManager;
-
 /**
- * /admin/v1/roles/{id}/menus called the way a client calls it: a signed token, an ACTIVE local user, the
- * real seed. Each test runs in a transaction that is rolled back, so tests never see each other's rows.
+ * /admin/v1/roles/{id}/menus called the way a client calls it: a signed token, an ACTIVE local user, menus and
+ * realm roles in a real Keycloak. Keycloak can't roll back, and audit rows are written in a transaction of their
+ * own, so each test starts by emptying the tables it reads and putting the 12 default menus back.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
-@Transactional
 class RoleMenuControllerTest {
 
 	@Container
@@ -65,9 +69,9 @@ class RoleMenuControllerTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -85,20 +89,25 @@ class RoleMenuControllerTest {
 	@Autowired
 	private ObjectMapper objectMapper;
 
-	@Autowired
-	private EntityManager entityManager;
-
-	// No gateway or Keycloak in tests; role menus must never call either
+	// No gateway in tests; role menus must never call it
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
 
-	@MockitoBean
+	// The real client, watched, so a test can check that only the difference is written
+	@MockitoSpyBean
 	private KeycloakClient keycloakClient;
 
 	@BeforeEach
-	void insertAdmin() {
+	void startClean() {
+		jdbc.update("DELETE FROM audit_log");
+		jdbc.update("DELETE FROM role_menus");
+		jdbc.update("DELETE FROM user_roles");
+		jdbc.update("DELETE FROM users");
+		// SUPER_ADMIN comes from the seed and stays
+		jdbc.update("DELETE FROM roles WHERE is_system = false");
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
+		KeycloakMenus.resetToDefaults(keycloakClient);
 	}
 
 	// ---- GET /roles/{id}/menus ----
@@ -178,19 +187,22 @@ class RoleMenuControllerTest {
 	@Test
 	void replaceChangesOnlyTheDifference() throws Exception {
 		UUID id = insertRole("NURSE");
-		// An old date, so a link that was deleted and inserted again would show a new one
-		Timestamp longAgo = Timestamp.valueOf("2020-01-01 00:00:00");
-		linkMenuAt(id, "dashboard", longAgo);
+		linkMenu(id, "dashboard");
 		linkMenu(id, "exports");
 
 		putMenus(id.toString(), menuIdsBody("dashboard", "compliance"))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.menus[*].key").value(contains("dashboard", "compliance")))
 				.andExpect(content().json("{\"data\": {\"warnings\": []}}"));
-		sendPendingWrites();
 
 		assertLinks(id, "compliance", "dashboard");
-		assertThat(linkCreatedAt(id, "dashboard")).isEqualTo(longAgo);
+		// Only the difference went to Keycloak: dashboard was neither taken out nor put back. The ids are read
+		// before verify(), since reading them calls the watched client too
+		String realmRoleId = realmRoleId(id);
+		List<String> compliance = List.of(menuId("compliance").toString());
+		List<String> exports = List.of(menuId("exports").toString());
+		verify(keycloakClient).addComposites(realmRoleId, compliance);
+		verify(keycloakClient).removeComposites(realmRoleId, exports);
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.ROLE_MENUS_UPDATED, id.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT entity_type, before::text AS before,"
 				+ " after::text AS after FROM audit_log WHERE entity_id = ?", id.toString());
@@ -210,7 +222,6 @@ class RoleMenuControllerTest {
 				.andExpect(jsonPath("$.data.menus[*].key").value(contains("patient-detail")))
 				.andExpect(jsonPath("$.data.warnings").value(contains("DETAIL 'patient-detail' given without its"
 						+ " parent 'patients'; users get it only if another of their roles gives 'patients'.")));
-		sendPendingWrites();
 
 		assertLinks(id, "patient-detail");
 	}
@@ -234,7 +245,6 @@ class RoleMenuControllerTest {
 		putMenus(id.toString(), "{\"menuIds\": []}")
 				.andExpect(status().isOk())
 				.andExpect(content().json("{\"data\": {\"menus\": [], \"warnings\": []}}", JsonCompareMode.STRICT));
-		sendPendingWrites();
 
 		assertLinks(id);
 		String after = jdbc.queryForObject("SELECT after::text FROM audit_log WHERE entity_id = ?", String.class,
@@ -249,7 +259,6 @@ class RoleMenuControllerTest {
 		putMenus(id.toString(), menuIdsBody("dashboard", "dashboard"))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.menus[*].key").value(contains("dashboard")));
-		sendPendingWrites();
 
 		assertLinks(id, "dashboard");
 	}
@@ -265,7 +274,6 @@ class RoleMenuControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.menus[*].key").value(contains("dashboard", "patient-detail")))
 				.andExpect(jsonPath("$.data.warnings.length()").value(1));
-		sendPendingWrites();
 
 		assertLinks(id, "dashboard", "patient-detail");
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
@@ -273,19 +281,18 @@ class RoleMenuControllerTest {
 
 	@Test
 	void inactiveMenuCanBeAssigned() throws Exception {
-		jdbc.update("UPDATE menus SET is_active = false WHERE key = 'events'");
+		KeycloakMenus.setAttribute(keycloakClient, "events", "isActive", "false");
 		UUID id = insertRole("NURSE");
 
 		putMenus(id.toString(), menuIdsBody("events"))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.menus[*].key").value(contains("events")));
-		sendPendingWrites();
 
 		assertLinks(id, "events");
 	}
 
 	@Test
-	void noGatewayOrKeycloakCall() throws Exception {
+	void noGatewayCall() throws Exception {
 		UUID id = insertRole("NURSE");
 		linkMenu(id, "exports");
 
@@ -294,7 +301,6 @@ class RoleMenuControllerTest {
 		putMenus(id.toString(), menuIdsBody("dashboard", "patient-detail")).andExpect(status().isOk());
 
 		verifyNoInteractions(gatewaySyncClient);
-		verifyNoInteractions(keycloakClient);
 	}
 
 	// ---- PUT /roles/{id}/menus: rejected ----
@@ -379,6 +385,27 @@ class RoleMenuControllerTest {
 				"Invalid request: id has an invalid value.");
 	}
 
+	// ---- role not in Keycloak yet ----
+
+	@Test
+	void roleNotInKeycloakYetHasNoMenus() throws Exception {
+		UUID id = insertRoleOnlyInOurTable("ROLE_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
+
+		getMenus(id.toString())
+				.andExpect(status().isOk())
+				.andExpect(content().json("{\"data\": []}", JsonCompareMode.STRICT));
+	}
+
+	@Test
+	void roleNotInKeycloakYetCantTakeMenus() throws Exception {
+		UUID id = insertRoleOnlyInOurTable("ROLE_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
+
+		expectPutRejected(id.toString(), menuIdsBody("dashboard"), 502, "KEYCLOAK_SYNC_FAILED",
+				"Role not in Keycloak yet. Retry POST /admin/v1/roles/" + id + "/sync, then save the menus again."
+						+ " Nothing was changed.");
+		verify(keycloakClient, never()).addComposites(anyString(), anyList());
+	}
+
 	// ---- helpers ----
 
 	private ResultActions getMenus(String roleId) throws Exception {
@@ -399,15 +426,17 @@ class RoleMenuControllerTest {
 		putMenus(roleId, body)
 				.andExpect(status().is(status))
 				.andExpect(content().json(errorJson(code, message), JsonCompareMode.STRICT));
-		sendPendingWrites();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
 	}
 
-	/** The role has exactly these menus, A to Z by key. */
+	/** The role's realm role in Keycloak has exactly these menus. */
 	private void assertLinks(UUID roleId, String... keys) {
-		List<String> actual = jdbc.queryForList("SELECT m.key FROM role_menus rm JOIN menus m ON m.id = rm.menu_id"
-				+ " WHERE rm.role_id = ? ORDER BY m.key", String.class, roleId);
-		assertThat(actual).containsExactly(keys);
+		List<String> expected = new ArrayList<>();
+		for (String key : keys) {
+			expected.add(menuId(key).toString());
+		}
+		assertThat(keycloakClient.listCompositeClientRoleIds(realmRoleId(roleId)))
+				.containsExactlyInAnyOrderElementsOf(expected);
 	}
 
 	private String menuIdsBody(String... keys) throws Exception {
@@ -422,36 +451,38 @@ class RoleMenuControllerTest {
 		return jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
 	}
 
-	private void sendPendingWrites() {
-		entityManager.flush();
+	/**
+	 * A role in our table and its realm role in Keycloak, as gateway sync leaves them. Keycloak keeps realm roles
+	 * between tests, so the name gets a part of its own.
+	 */
+	private UUID insertRole(String name) {
+		String uniqueName = name + "_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+		keycloakClient.createRealmRole(uniqueName, Map.of());
+		return insertRoleOnlyInOurTable(uniqueName);
 	}
 
-	private UUID insertRole(String name) {
+	/** A role whose gateway sync hasn't worked yet: no realm role in Keycloak. */
+	private UUID insertRoleOnlyInOurTable(String name) {
 		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id",
 				UUID.class, name, name);
 	}
 
+	private String realmRoleId(UUID roleId) {
+		String name = jdbc.queryForObject("SELECT name FROM roles WHERE id = ?", String.class, roleId);
+		return keycloakClient.findRealmRoleByName(name).orElseThrow().id();
+	}
+
 	private void insertNav(String key, int sortOrder) {
-		jdbc.update("INSERT INTO menus (key, label, path, type, sort_order) VALUES (?, ?, ?, 'NAV', ?)",
-				key, key, "/" + key, sortOrder);
+		keycloakClient.createClientRole(MenuSeedRunner.MENU_PREFIX + key, Map.of("label", key, "path", "/" + key,
+				"type", "NAV", "sortOrder", String.valueOf(sortOrder), "isActive", "true"));
 	}
 
 	private void linkMenu(UUID roleId, String menuKey) {
-		jdbc.update("INSERT INTO role_menus (role_id, menu_id) SELECT ?, id FROM menus WHERE key = ?", roleId, menuKey);
-	}
-
-	private void linkMenuAt(UUID roleId, String menuKey, Timestamp createdAt) {
-		jdbc.update("INSERT INTO role_menus (role_id, menu_id, created_at) SELECT ?, id, ? FROM menus WHERE key = ?",
-				roleId, createdAt, menuKey);
-	}
-
-	private Timestamp linkCreatedAt(UUID roleId, String menuKey) {
-		return jdbc.queryForObject("SELECT rm.created_at FROM role_menus rm JOIN menus m ON m.id = rm.menu_id"
-				+ " WHERE rm.role_id = ? AND m.key = ?", Timestamp.class, roleId, menuKey);
+		keycloakClient.addComposites(realmRoleId(roleId), List.of(menuId(menuKey).toString()));
 	}
 
 	private UUID menuId(String key) {
-		return jdbc.queryForObject("SELECT id FROM menus WHERE key = ?", UUID.class, key);
+		return UUID.fromString(KeycloakMenus.find(keycloakClient, key).id());
 	}
 
 	private String errorJson(String code, String message) throws Exception {

@@ -26,7 +26,7 @@ import com.sun.net.httpserver.HttpServer;
  */
 public class TestTokens {
 
-	public static final String ISSUER = "http://test-keycloak/realms/cce";
+	public static final String ISSUER = "http://127.0.0.1:1/realms/cce";
 	public static final String AUDIENCE = "cce-admin-service";
 	private static final String KEY_ID = "test-key";
 

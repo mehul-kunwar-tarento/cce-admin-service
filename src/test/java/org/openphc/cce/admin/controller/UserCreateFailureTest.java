@@ -56,7 +56,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class UserCreateFailureTest {
 
 	private static final String KEYCLOAK_ID = "9ed584e3-2781-4abe-909e-a4a8a30a0f3e";
-	private static final String PREFIX = "Keycloak at http://test-keycloak: could not create user alice: ";
+	private static final String PREFIX = "Keycloak at http://127.0.0.1:1: could not create user alice: ";
 
 	@Container
 	@ServiceConnection
@@ -68,9 +68,9 @@ class UserCreateFailureTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://test-keycloak");
+		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
 		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
-		registry.add("GATEWAY_BASE_URL", () -> "http://test-gateway");
+		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
 
@@ -167,7 +167,7 @@ class UserCreateFailureTest {
 	@Test
 	void assignFailsAndTheAccountIsRemoved(CapturedOutput output) throws Exception {
 		keycloakCreatesTheAccount();
-		doThrow(new KeycloakException("Keycloak at http://test-keycloak: could not assign realm roles NURSE to user "
+		doThrow(new KeycloakException("Keycloak at http://127.0.0.1:1: could not assign realm roles NURSE to user "
 				+ KEYCLOAK_ID + ": ", "Keycloak has no realm role NURSE", null))
 				.when(keycloakClient).assignRealmRoles(KEYCLOAK_ID, List.of("NURSE"));
 
@@ -209,10 +209,10 @@ class UserCreateFailureTest {
 	@Test
 	void undoFailsAndAnOperatorMustDeleteTheAccount() throws Exception {
 		keycloakCreatesTheAccount();
-		doThrow(new KeycloakException("Keycloak at http://test-keycloak: could not assign realm roles NURSE to user "
+		doThrow(new KeycloakException("Keycloak at http://127.0.0.1:1: could not assign realm roles NURSE to user "
 				+ KEYCLOAK_ID + ": ", "HTTP 500", null))
 				.when(keycloakClient).assignRealmRoles(KEYCLOAK_ID, List.of("NURSE"));
-		doThrow(new KeycloakException("Keycloak at http://test-keycloak: could not delete user " + KEYCLOAK_ID + ": ",
+		doThrow(new KeycloakException("Keycloak at http://127.0.0.1:1: could not delete user " + KEYCLOAK_ID + ": ",
 				"Connection refused", null))
 				.when(keycloakClient).deleteUser(KEYCLOAK_ID);
 

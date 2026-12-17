@@ -26,4 +26,10 @@ public record MenuNode(
 		return new MenuNode(menu.getId(), menu.getKey(), menu.getLabel(), menu.getPath(), menu.getIcon(),
 				menu.getType(), new ArrayList<>());
 	}
+
+	/** A node for this menu, with an empty children list to be filled by the caller. */
+	public static MenuNode from(MenuSnapshot menu) {
+		return new MenuNode(menu.id(), menu.key(), menu.label(), menu.path(), menu.icon(), menu.type(),
+				new ArrayList<>());
+	}
 }

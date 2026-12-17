@@ -2,6 +2,7 @@ package org.openphc.cce.admin.service;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -9,61 +10,61 @@ import java.util.UUID;
 
 import org.openphc.cce.admin.audit.AuditAction;
 import org.openphc.cce.admin.audit.AuditWriter;
+import org.openphc.cce.admin.bootstrap.MenuSeedRunner;
+import org.openphc.cce.admin.client.KeycloakClient;
+import org.openphc.cce.admin.client.KeycloakConflictException;
+import org.openphc.cce.admin.client.KeycloakException;
+import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.dto.DeletedMenu;
 import org.openphc.cce.admin.dto.MenuRequest;
 import org.openphc.cce.admin.dto.MenuResponse;
 import org.openphc.cce.admin.dto.MenuSnapshot;
-import org.openphc.cce.admin.entity.Menu;
 import org.openphc.cce.admin.entity.MenuType;
-import org.openphc.cce.admin.entity.RoleMenu;
+import org.openphc.cce.admin.entity.Role;
 import org.openphc.cce.admin.error.ApiException;
-import org.openphc.cce.admin.error.ConstraintViolations;
 import org.openphc.cce.admin.error.ErrorCode;
-import org.openphc.cce.admin.repository.MenuRepository;
-import org.openphc.cce.admin.repository.RoleMenuRepository;
-import org.springframework.dao.DataIntegrityViolationException;
+import org.openphc.cce.admin.repository.RoleRepository;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
-/** The menu catalog: read as a tree, create, change and delete. */
+/** The menu catalog: read as a tree, create, change and delete. How menus are kept in Keycloak: MenuCatalog. */
 @Service
 public class MenuService {
 
 	private static final String ENTITY_TYPE = "MENU";
-	// The unique constraint on menus.key; the guard against two creates racing past the check in create
-	private static final String KEY_CONSTRAINT = "uk_menus_key";
 
-	private final MenuRepository menuRepository;
-	private final RoleMenuRepository roleMenuRepository;
+	private final KeycloakClient keycloakClient;
+	private final MenuCatalog menuCatalog;
+	private final RoleRepository roleRepository;
 	private final AuditWriter auditWriter;
 
-	public MenuService(MenuRepository menuRepository, RoleMenuRepository roleMenuRepository,
+	public MenuService(KeycloakClient keycloakClient, MenuCatalog menuCatalog, RoleRepository roleRepository,
 			AuditWriter auditWriter) {
-		this.menuRepository = menuRepository;
-		this.roleMenuRepository = roleMenuRepository;
+		this.keycloakClient = keycloakClient;
+		this.menuCatalog = menuCatalog;
+		this.roleRepository = roleRepository;
 		this.auditWriter = auditWriter;
 	}
 
 	/** Every menu, inactive ones included: NAV menus in order, each with its DETAIL menus as children. */
-	@Transactional(readOnly = true)
 	public List<MenuResponse> getTree() {
-		// Sorted by the database, so every list below comes out in sidebar order
-		List<Menu> menus = menuRepository.findAllByOrderBySortOrderAscKeyAsc();
+		// Sorted, so every list below comes out in sidebar order
+		List<MenuSnapshot> menus = menuCatalog.all();
 
 		List<MenuResponse> navNodes = new ArrayList<>();
 		Map<UUID, MenuResponse> navById = new HashMap<>();
-		for (Menu menu : menus) {
-			if (menu.getType() == MenuType.NAV) {
+		for (MenuSnapshot menu : menus) {
+			if (menu.type() == MenuType.NAV) {
 				MenuResponse node = MenuResponse.from(menu);
 				navNodes.add(node);
-				navById.put(menu.getId(), node);
+				navById.put(menu.id(), node);
 			}
 		}
 
-		for (Menu menu : menus) {
-			if (menu.getType() == MenuType.DETAIL) {
-				MenuResponse parent = navById.get(menu.getParentId());
+		for (MenuSnapshot menu : menus) {
+			if (menu.type() == MenuType.DETAIL) {
+				MenuResponse parent = navById.get(menu.parentId());
 				if (parent == null) {
 					// The create and edit rules never allow this; show it at the top rather than hide it
 					navNodes.add(MenuResponse.from(menu));
@@ -75,45 +76,50 @@ public class MenuService {
 		return navNodes;
 	}
 
-	/** Saves a new menu and its audit row in one transaction. */
-	@Transactional
+	/** Creates the menu in Keycloak, then writes its audit row. */
 	public MenuResponse create(MenuRequest request) {
-		if (menuRepository.existsByKey(request.key())) {
+		List<MenuSnapshot> menus = menuCatalog.all();
+		if (findByKey(menus, request.key()) != null) {
 			throw duplicateKey(request.key());
 		}
 		MenuType type = MenuType.valueOf(request.type());
-		checkParent(type, request.parentId());
+		String parentKey = checkParent(menus, type, request.parentId());
 
-		Menu menu = new Menu(request.key(), request.label(), request.path(), emptyToNull(request.icon()), type,
-				request.parentId(), request.sortOrder(), activeOrDefault(request.isActive()));
+		String icon = emptyToNull(request.icon());
+		boolean isActive = activeOrDefault(request.isActive());
+		KeycloakRole created;
 		try {
-			// Insert now rather than at commit, so a database error surfaces here
-			menuRepository.saveAndFlush(menu);
-		} catch (DataIntegrityViolationException e) {
-			// Another request created the same key between the check above and this insert
-			if (ConstraintViolations.isViolationOf(e, KEY_CONSTRAINT)) {
+			created = keycloakClient.createClientRole(MenuSeedRunner.MENU_PREFIX + request.key(),
+					attributes(request.label(), request.path(), icon, type, parentKey, request.sortOrder(), isActive));
+		} catch (KeycloakConflictException e) {
+			// Another request created the same key between the check above and this call
+			throw duplicateKey(request.key());
+		} catch (KeycloakException e) {
+			// When creates of the same key race, Keycloak's own database may refuse the loser before Keycloak can
+			// answer 409; it then answers 500. If the menu is there now, another request won.
+			if (findByKey(menuCatalog.all(), request.key()) != null) {
 				throw duplicateKey(request.key());
 			}
 			throw e;
 		}
 
-		auditWriter.record(AuditAction.MENU_CREATED, ENTITY_TYPE, menu.getId().toString(), null,
-				MenuSnapshot.of(menu));
+		MenuSnapshot menu = new MenuSnapshot(UUID.fromString(created.id()), request.key(), request.label(),
+				request.path(), icon, type, request.parentId(), request.sortOrder(), isActive);
+		auditWriter.recordAfterKeycloak(AuditAction.MENU_CREATED, ENTITY_TYPE, menu.id().toString(), null, menu);
 		return MenuResponse.from(menu);
 	}
 
 	/**
-	 * Replaces a menu with the complete new version in the request. Every check only reads; nothing is
-	 * written until all pass. The same values as now write nothing and no audit row.
+	 * Replaces a menu with the complete new version in the request. Every check only reads; nothing is written
+	 * until all pass. The same values as now write nothing and no audit row.
 	 */
-	@Transactional
 	public MenuResponse update(UUID id, MenuRequest request) {
-		Optional<Menu> found = menuRepository.findById(id);
-		if (found.isEmpty()) {
+		List<MenuSnapshot> menus = menuCatalog.all();
+		MenuSnapshot before = MenuCatalog.findById(menus, id);
+		if (before == null) {
 			throw notFound(id);
 		}
-		Menu menu = found.get();
-		if (!menu.getKey().equals(request.key())) {
+		if (!before.key().equals(request.key())) {
 			throw invalid("Menu key cannot be changed (consoles find their screens by it). To use a different"
 					+ " key, create a new menu. Nothing was changed.");
 		}
@@ -126,78 +132,122 @@ public class MenuService {
 			throw invalid("A menu cannot be its own parent.");
 		}
 		MenuType type = MenuType.valueOf(request.type());
-		checkParent(type, request.parentId());
-		if (type == MenuType.DETAIL && menuRepository.existsByParentId(id)) {
-			throw invalid("'" + menu.getKey() + "' has DETAIL menus under it, so it can't become a DETAIL."
+		String parentKey = checkParent(menus, type, request.parentId());
+		if (type == MenuType.DETAIL && hasChildren(menus, id)) {
+			throw invalid("'" + before.key() + "' has DETAIL menus under it, so it can't become a DETAIL."
 					+ " Move or delete them first. Nothing was changed.");
 		}
 
-		MenuSnapshot before = MenuSnapshot.of(menu);
 		String icon = emptyToNull(request.icon());
-		MenuSnapshot wanted = new MenuSnapshot(id, menu.getKey(), request.label(), request.path(), icon, type,
+		MenuSnapshot after = new MenuSnapshot(id, before.key(), request.label(), request.path(), icon, type,
 				request.parentId(), request.sortOrder(), request.isActive());
-		if (wanted.equals(before)) {
+		if (after.equals(before)) {
 			// Same values as now: nothing to save and nothing to audit
-			return MenuResponse.from(menu);
+			return MenuResponse.from(before);
 		}
 
-		menu.change(request.label(), request.path(), icon, type, request.parentId(), request.sortOrder(),
-				request.isActive());
-		menuRepository.saveAndFlush(menu);
-		auditWriter.record(AuditAction.MENU_UPDATED, ENTITY_TYPE, id.toString(), before, MenuSnapshot.of(menu));
-		return MenuResponse.from(menu);
+		keycloakClient.updateClientRoleAttributes(id.toString(),
+				attributes(after.label(), after.path(), icon, type, parentKey, after.sortOrder(), after.isActive()));
+		auditWriter.recordAfterKeycloak(AuditAction.MENU_UPDATED, ENTITY_TYPE, id.toString(), before, after);
+		return MenuResponse.from(after);
 	}
 
-	/** Deletes a menu and its role links in one transaction. A NAV with DETAIL menus under it is refused. */
-	@Transactional
+	/**
+	 * Deletes a menu; Keycloak also takes it out of every role that had it. A NAV with DETAIL menus under it is
+	 * refused.
+	 */
 	public void delete(UUID id) {
-		Optional<Menu> found = menuRepository.findById(id);
-		if (found.isEmpty()) {
+		List<MenuSnapshot> menus = menuCatalog.all();
+		MenuSnapshot menu = MenuCatalog.findById(menus, id);
+		if (menu == null) {
 			throw notFound(id);
 		}
-		Menu menu = found.get();
 		// Only a NAV can have children, so this is the "NAV with DETAIL menus" case
-		if (menuRepository.existsByParentId(id)) {
-			throw invalid("'" + menu.getKey() + "' still has DETAIL menus under it. Delete or move its DETAIL menus"
+		if (hasChildren(menus, id)) {
+			throw invalid("'" + menu.key() + "' still has DETAIL menus under it. Delete or move its DETAIL menus"
 					+ " first. Nothing was deleted.");
 		}
 
-		List<RoleMenu> links = roleMenuRepository.findByMenuIdOrderByRoleId(id);
-		List<UUID> roleIds = new ArrayList<>();
-		for (RoleMenu link : links) {
-			roleIds.add(link.getRoleId());
-		}
-		DeletedMenu before = new DeletedMenu(MenuSnapshot.of(menu), roleIds);
-
-		// The links first: the database refuses to delete a menu that role_menus still points at
-		roleMenuRepository.deleteAll(links);
-		menuRepository.delete(menu);
-		// Delete now rather than at commit, so a database error surfaces here
-		menuRepository.flush();
-
-		auditWriter.record(AuditAction.MENU_DELETED, ENTITY_TYPE, id.toString(), before, null);
+		DeletedMenu before = new DeletedMenu(menu, rolesWithMenu(id));
+		keycloakClient.deleteClientRole(id.toString());
+		auditWriter.recordAfterKeycloak(AuditAction.MENU_DELETED, ENTITY_TYPE, id.toString(), before, null);
 	}
 
-	/** NAV has no parent; DETAIL has a parent that exists and is a NAV. */
-	private void checkParent(MenuType type, UUID parentId) {
+	/** A menu's fields as role attributes. A menu without an icon or parent has no such attribute at all. */
+	private Map<String, String> attributes(String label, String path, String icon, MenuType type, String parentKey,
+			int sortOrder, boolean isActive) {
+		Map<String, String> attributes = new LinkedHashMap<>();
+		attributes.put(MenuCatalog.LABEL, label);
+		attributes.put(MenuCatalog.PATH, path);
+		if (icon != null) {
+			attributes.put(MenuCatalog.ICON, icon);
+		}
+		attributes.put(MenuCatalog.TYPE, type.name());
+		if (parentKey != null) {
+			attributes.put(MenuCatalog.PARENT_KEY, parentKey);
+		}
+		attributes.put(MenuCatalog.SORT_ORDER, String.valueOf(sortOrder));
+		attributes.put(MenuCatalog.IS_ACTIVE, String.valueOf(isActive));
+		return attributes;
+	}
+
+	/** NAV has no parent; DETAIL has a parent that exists and is a NAV. Returns the parent's key, or null. */
+	private String checkParent(List<MenuSnapshot> menus, MenuType type, UUID parentId) {
 		if (type == MenuType.NAV) {
 			if (parentId != null) {
 				throw invalid("A NAV menu has no parent; leave parentId empty.");
 			}
-			return;
+			return null;
 		}
 
 		if (parentId == null) {
 			throw invalid("A DETAIL menu needs a NAV parent in parentId.");
 		}
-		Optional<Menu> parent = menuRepository.findById(parentId);
-		if (parent.isEmpty()) {
+		MenuSnapshot parent = MenuCatalog.findById(menus, parentId);
+		if (parent == null) {
 			throw invalid("parentId " + parentId + " is not a menu.");
 		}
-		if (parent.get().getType() != MenuType.NAV) {
-			throw invalid("The parent of a DETAIL menu must be a NAV menu; '" + parent.get().getKey()
-					+ "' is a DETAIL.");
+		if (parent.type() != MenuType.NAV) {
+			throw invalid("The parent of a DETAIL menu must be a NAV menu; '" + parent.key() + "' is a DETAIL.");
 		}
+		return parent.key();
+	}
+
+	/**
+	 * Ids of the roles whose realm role contains this menu, for the audit row. Roles are still kept in our
+	 * database, and each one's realm role in Keycloak has the same name.
+	 */
+	private List<UUID> rolesWithMenu(UUID menuId) {
+		List<UUID> roleIds = new ArrayList<>();
+		for (Role role : roleRepository.findAll(Sort.by("id"))) {
+			Optional<KeycloakRole> realmRole = keycloakClient.findRealmRoleByName(role.getName());
+			// A role whose realm role isn't in Keycloak yet (sync not done) can't contain the menu
+			if (realmRole.isPresent()) {
+				List<String> menuIds = keycloakClient.listCompositeClientRoleIds(realmRole.get().id());
+				if (menuIds.contains(menuId.toString())) {
+					roleIds.add(role.getId());
+				}
+			}
+		}
+		return roleIds;
+	}
+
+	private boolean hasChildren(List<MenuSnapshot> menus, UUID id) {
+		for (MenuSnapshot menu : menus) {
+			if (id.equals(menu.parentId())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private MenuSnapshot findByKey(List<MenuSnapshot> menus, String key) {
+		for (MenuSnapshot menu : menus) {
+			if (menu.key().equals(key)) {
+				return menu;
+			}
+		}
+		return null;
 	}
 
 	/** A blank optional icon means no icon. */

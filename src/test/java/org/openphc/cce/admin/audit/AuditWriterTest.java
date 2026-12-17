@@ -1,6 +1,7 @@
 package org.openphc.cce.admin.audit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
@@ -10,9 +11,12 @@ import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.openphc.cce.admin.security.CurrentUser;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -29,10 +33,11 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * rollback), because "no transaction" and "rolled back" are what is being tested.
  */
 // The whole app starts (security included), so the JWT, Keycloak and gateway settings need values
-@SpringBootTest(properties = { "JWT_ISSUER=http://test-keycloak/realms/cce", "JWT_AUDIENCE=cce-admin-service",
-		"KEYCLOAK_BASE_URL=http://test-keycloak", "KEYCLOAK_CLIENT_SECRET=test-secret",
-		"GATEWAY_BASE_URL=http://test-gateway" })
+@SpringBootTest(properties = { "JWT_ISSUER=http://127.0.0.1:1/realms/cce", "JWT_AUDIENCE=cce-admin-service",
+		"KEYCLOAK_BASE_URL=http://127.0.0.1:1", "KEYCLOAK_CLIENT_SECRET=test-secret",
+		"GATEWAY_BASE_URL=http://127.0.0.1:2" })
 @Testcontainers
+@ExtendWith(OutputCaptureExtension.class)
 class AuditWriterTest {
 
 	@Container
@@ -213,6 +218,43 @@ class AuditWriterTest {
 		assertThat(row.get("actor_username")).isEqualTo("alice");
 		assertThat(row.get("entity_type")).isEqualTo("USER");
 		assertThat(row.get("ip_address")).isEqualTo("1.2.3.4");
+	}
+
+	// ---- after a Keycloak change ----
+
+	@Test
+	void afterKeycloakRowIsWrittenWithoutACallerTransaction() {
+		auditWriter.recordAfterKeycloak(AuditAction.MENU_CREATED, "MENU", "menu-1", null,
+				Map.of("key", "reports"));
+
+		AuditAssert.exactlyOneRow(jdbc, AuditAction.MENU_CREATED, "menu-1");
+		Map<String, Object> row = jdbc.queryForMap("SELECT before, after ->> 'key' AS after_key FROM audit_log");
+		assertThat(row.get("before")).isNull();
+		assertThat(row.get("after_key")).isEqualTo("reports");
+	}
+
+	@Test
+	void afterKeycloakRowSurvivesTheCallerRollback() {
+		transaction.executeWithoutResult(status -> {
+			auditWriter.recordAfterKeycloak(AuditAction.MENU_UPDATED, "MENU", "menu-1", Map.of("label", "Old"),
+					Map.of("label", "New"));
+			status.setRollbackOnly();
+		});
+
+		AuditAssert.exactlyOneRow(jdbc, AuditAction.MENU_UPDATED, "menu-1");
+	}
+
+	@Test
+	void afterKeycloakRowThatCantBeWrittenIsLoggedAndDoesNotThrow(CapturedOutput output) {
+		// Longer than audit_log.entity_id (64), so the database refuses the row
+		String tooLongId = "m".repeat(65);
+
+		assertThatCode(() -> auditWriter.recordAfterKeycloak(AuditAction.MENU_DELETED, "MENU", tooLongId,
+				Map.of("key", "events"), null)).doesNotThrowAnyException();
+
+		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
+		assertThat(output).contains("ERROR").contains("Audit row for MENU_DELETED MENU " + tooLongId
+				+ " not written; the change is saved in Keycloak. before={\"key\":\"events\"}, after=null");
 	}
 
 	// ---- helpers ----
