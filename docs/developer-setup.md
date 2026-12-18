@@ -418,15 +418,29 @@ SPRING_PROFILES_ACTIVE=local ./gradlew bootRun        # 2. the service (own term
 
 | Class | Scenario | Checks |
 |---|---|---|
-| `S1SidebarE2E` | Console user logs in | `/me` and `/me/menus` through the gateway; exactly the role's 2 menus |
-| `S2CreateUserE2E` | Onboard a user with 2 roles | 201; Keycloak account with both realm roles; `users`, `user_roles`, 1 `USER_CREATED` |
-| `S3RoleSetupE2E` | Create and set up a role | realm role straight away; menus; permissions; the role's user gets 200 on `GET /users`, the **gateway's** 403 on `POST /roles` and on `GET /users/{id}` |
-| `S4ChangeUserRolesE2E` | Change a user's roles | `[A, B]` → `[B, C]`: Keycloak and `user_roles` = `[B, C]`; 1 `USER_ROLES_UPDATED` |
-| `S5DeactivateUserE2E` | Deactivate a user | Keycloak disabled; INACTIVE, roles kept; old token → **our** 403; new login refused by Keycloak |
-| `S6SyncFailureE2E` | Sync fails, then Re-sync | **Stops the gateway**, saves straight on :8085 → 502, rows kept; starts it; `/sync` → 204 and the realm role exists. Always leaves the gateway running |
+| `S1SidebarE2E` | Console user logs in | Menu ids from `GET /menus`; `/me` and `/me/menus` through the gateway; exactly the role's 2 menus |
+| `S2CreateUserE2E` | Onboard a user with 2 roles | 201; Keycloak account with both realm roles; `users` row, 1 `USER_CREATED` (role links only in Keycloak since S16) |
+| `S3RoleSetupE2E` | Create and set up a role | realm role straight away, marked `cceAdmin=true`, id = the role's id; its 2 menus as composites; permissions; the role's user gets 200 on `GET /users`, the **gateway's** 403 on `POST /roles` and on `GET /users/{id}` |
+| `S4ChangeUserRolesE2E` | Change a user's roles | `[A, B]` → `[B, C]`: Keycloak = `[B, C]`; 1 `USER_ROLES_UPDATED` |
+| `S5DeactivateUserE2E` | Deactivate a user | Keycloak disabled; INACTIVE, realm role kept in Keycloak; old token → **our** 403; new login refused by Keycloak |
+| `S6SyncFailureE2E` | Sync fails, then Re-sync | **Stops the gateway**, saves straight on :8085 → 502: realm role made and marked, default row and later rows kept; starts it; `/sync` → 204 and the gateway writes the realm role's description. Always leaves the gateway running |
 | `ApiDocsE2E` | B-06 | `/v3/api-docs` lists exactly the PRD's 24 endpoints |
 
-Each class first checks that the **real** gateway is on :8095 (not the stand-in). Users made by
+Each class first checks that the **real** gateway is on :8095 (not the stand-in).
+
+**Gateway version (2026-12-18).** gateway-service `main` now requires a Bearer token with the role
+`permission-sync` on `/api/permissions/**` (`PermissionSyncAuthFilter`). This service sends no token
+on the sync call yet (a separate task), so against today's `main` every role create, permission save,
+delete and `/sync` gets 502 (gateway log: `Permission sync call rejected`). Until then, run the
+scenarios against the gateway the service was built with, commit `dbf75dd`, from a worktree, and
+give the same `GATEWAY_DIR` to the e2e run (S6 restarts the gateway with `start-gateway.sh`):
+
+```bash
+OLD_GATEWAY=/path/outside/this/repo/gateway-service-dbf75dd   # any folder you like
+git -C ../gateway-service worktree add --detach "$OLD_GATEWAY" dbf75dd
+GATEWAY_DIR="$OLD_GATEWAY" ./local/start-gateway.sh
+GATEWAY_DIR="$OLD_GATEWAY" ./gradlew e2e
+``` Users made by
 `POST /users` get a password through Keycloak's Admin API and log in browser-style, so their
 tokens have `auth_time` like real ones.
 
@@ -446,7 +460,7 @@ tokens have `auth_time` like real ones.
 | Creating or deleting a role, or saving permissions, returns 502 `Gateway not reachable at http://localhost:8095` | No gateway on 8095. The DB change is saved. Start the stand-in (§10.1) or the real gateway (§10.2); then, for a role that exists, call `POST /admin/v1/roles/{id}/sync` (S11) |
 | `/menus` empty, or `menus seeded` missing from the startup log | Keycloak was down at startup (look for `Default menus not seeded`): start it, then restart the service. Or Keycloak still has the realm from before S14: its service account can't create roles. Reset as for a changed realm file (above) |
 | `/menus`, `/roles/{id}/menus` or `/me/menus` return 502 `Keycloak error: …` | Keycloak can't be reached, or (`HTTP 403` in the reason) the realm predates S14's service-account roles: reset it |
-| `PUT /roles/{id}/menus` returns 502 `Role not in Keycloak yet` | The role was created while the gateway was down, so its realm role doesn't exist. Start the gateway, `POST /admin/v1/roles/{id}/sync`, save again |
+| Every role create, permission save, delete or `/sync` returns 502 and the gateway log says `Permission sync call rejected: no valid Bearer token` | The gateway is today's `main`, which needs a token on its sync endpoint. Use the older gateway (§13, "Gateway version") |
 | Reset password returns 502 locally | Mailpit is not running (`docker compose up -d`), or this Keycloak predates the mail settings: run `./local/setup-admin-ui.sh`. The email itself is at <http://localhost:8025> |
 | Every call gets 401 `Missing or invalid token.` | No token, an expired one, one from another realm (`iss`), or one not meant for this service (`aud` without `cce-admin-service`). Get a fresh one with `get-token.sh`; the reason is in the DEBUG log of `JsonAuthEntryPoint` |
 | `start-gateway.sh`: `something already listens on :8095` | The stand-in or a gateway is running. `ss -ltnp 'sport = :8095'` → `kill <pid>`, then start again |

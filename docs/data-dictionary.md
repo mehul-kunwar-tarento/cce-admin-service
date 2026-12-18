@@ -10,6 +10,10 @@
 > **Menus moved to Keycloak (S15, SPEC D15).** Menus and the role → menu links now live in Keycloak
 > (§8.4). The `menus` and `role_menus` tables are no longer read or written; they stay until S19 drops
 > them, together with `users`, `roles` and `user_roles`.
+>
+> **Roles moved to Keycloak (S16, SPEC D15).** Roles and which user holds which role now live in
+> Keycloak (§8.5). The `roles` and `user_roles` tables are no longer read or written; they stay until
+> S19 drops them.
 
 ## 1. Database Tables
 
@@ -49,6 +53,8 @@ A local copy of each person who can log in; 1:1 with a Keycloak user.
 CHECK `status IN ('ACTIVE','INACTIVE','LOCKED')`.
 
 ### 1.3 `roles`
+
+Unused since S16: roles are realm roles in Keycloak (§8.5). Dropped in S19.
 
 | Column | Type | Null | Default | Description |
 |--------|------|------|---------|-------------|
@@ -103,6 +109,9 @@ Which role sees which menu (soft control).
 when it is deleted, S5; the PK only helps lookups that start with `role_id`).
 
 ### 1.6 `user_roles`
+
+Unused since S16: which user holds which role is the user's realm role mappings in Keycloak (§8.5).
+Dropped in S19.
 
 Which user holds which role. Kept when a user is deactivated or locked, so re-activation restores
 access (B-34).
@@ -208,8 +217,9 @@ erDiagram
     }
 ```
 
-Since S15, `menus` and `role_menus` are unused (§8.4); the diagram shows the tables as they still
-exist. `api_permissions` is joined to `roles` by **name**, not by id (D11), which is why mixing a
+Since S15, `menus` and `role_menus` are unused (§8.4), and since S16 `roles` and `user_roles` too
+(§8.5); the diagram shows the tables as they still exist. `api_permissions` is joined to the role by
+**name** (since S16, the Keycloak realm role's name), not by id (D11), which is why mixing a
 `BIGSERIAL` id with UUIDs elsewhere is safe (D1). `audit_log` has no relationships by design.
 
 ## 2. Seed Data
@@ -269,18 +279,22 @@ Patients is its own top-level NAV, as B-02 requires. All 12 are `is_active = tru
 
 ### 2.4 Rows written at startup (not Flyway)
 
-`BootstrapAdminRunner` (S2a, D5) links the first admin once per environment, in one transaction:
+`BootstrapAdminRunner` (S2a, D5) links the first admin once per environment, in one transaction
+(since S16 without a `user_roles` row: the admin's `SUPER_ADMIN` is its Keycloak role mapping):
 
 | Table | Row |
 |-------|-----|
 | `users` | `keycloak_id` = the Keycloak id of `BOOTSTRAP_ADMIN_USERNAME`; username, email, names from Keycloak; `ACTIVE` |
-| `user_roles` | → `SUPER_ADMIN` |
 | `audit_log` | `actor_username` `SYSTEM`, action `BOOTSTRAP_ADMIN_LINKED`, `entity_type` `USER`, `entity_id` = `users.id` |
 
 `MenuSeedRunner` (S15) creates, in Keycloak, each of the 12 menus of §2.1 that is missing, on every
 start. A menu that is already there is never changed, so a restart doesn't undo an admin's edit; a
 default menu an admin deleted comes back on the next start. No audit row. Keycloak down → ERROR log,
 startup goes on, the next start tries again. Off when `cce.keycloak.seed-keycloak` is `false` (§7.4).
+
+`SuperAdminRoleRunner` (S16) marks the realm role `SUPER_ADMIN` as this service's system role once:
+`cceAdmin=true`, `isSystem=true`, `displayName` `Super Admin`, when the mark is missing. A marked role
+is never changed. Same switch as the menu seed.
 
 ## 3. Allowed Values
 
@@ -404,7 +418,7 @@ Built by `ActiveUserFilter` on every authenticated request and kept on the reque
 | `roles` | List\<String\> | From the token at `JWT_ROLES_CLAIM_PATH`; empty if the claim is missing |
 
 Used as the audit actor and for "not your own status / roles" (S10 rule c). `/me` and `/me/menus`
-do **not** use these token roles; they read `user_roles` (S12).
+do **not** use these token roles; they read the caller's realm role mappings in Keycloak (S12, S16).
 
 ### 5.2 Token claims read
 
@@ -440,11 +454,13 @@ do **not** use these token roles; they read `user_roles` (S12).
 | `RoleMenuItem` | `id`, `key`, `label`, `type`, `parentId` (one item of `GET /roles/{id}/menus` and of `RoleMenusResponse.menus`) | S7 |
 | `RoleMenusResponse` | `menus` (List\<RoleMenuItem\>, sidebar order: `sortOrder`, then `key`), `warnings` (List\<String\>, one per DETAIL without its NAV parent) | S7 |
 | `PermissionSnapshot` | `id` (Long), `httpMethod`, `uriPattern`, `description`, `resourceCategory`; one row of `GET` / `PUT /roles/{id}/permissions` (oldest first), also the row in audit before/after (`PermissionRow` is the request row, §4.6) | S6, S11 |
-| `MeResponse` | `id`, `username`, `email`, `firstName`, `lastName`, `roles` (names from `user_roles`, A→Z; `[]` if none), `facilityScope` | S12 rule a |
+| `MeResponse` | `id`, `username`, `email`, `firstName`, `lastName`, `roles` (names of the caller's realm roles marked `cceAdmin=true`, A→Z; `[]` if none), `facilityScope` | S12 rule a |
 | `MenuNode` | `id`, `key`, `label`, `path`, `icon`, `type`, `children` (List\<MenuNode\>, sidebar order; `[]` for a DETAIL); the item of `GET /me/menus` | S12 rule d |
 
 Since S15 a menu's `id` (in `MenuResponse`, `RoleMenuItem`, `MenuNode`, `parentId` and
-`RoleMenusRequest.menuIds`) is the id of its Keycloak client role, still a UUID.
+`RoleMenusRequest.menuIds`) is the id of its Keycloak client role, still a UUID. Since S16 a role's
+`id` (in `RoleResponse`, `UserRoleItem`, `roleIds`, the `roleId` filter and URLs) is the id of its
+Keycloak realm role, also a UUID.
 
 ## 7. Configuration Properties
 
@@ -516,7 +532,7 @@ from `JWT_ISSUER`. Outside `local`, a missing or empty `JWT_ISSUER` / `JWT_AUDIE
 | `KEYCLOAK_CLIENT_SECRET` | — | — (secret; from `.env`) | Yes | S2a |
 | `cce.keycloak.seed-keycloak` (YAML only) | `true` | — | No | S15 |
 
-`seed-keycloak` turns the startup seed (menus, and marking SUPER_ADMIN from S16) on or off (§2.4). Only the Spring tests set it to `false`
+`seed-keycloak` turns the startup seed (menus, and marking SUPER_ADMIN) on or off (§2.4). Only the Spring tests set it to `false`
 (`src/test/resources/config/application.properties`), because they replace Keycloak with a mock.
 
 Timeout: 10s to connect and 10s to answer (fixed, `KeycloakAdminClient.TIMEOUT`). A missing
@@ -587,12 +603,15 @@ Our record for a user read from Keycloak.
 | Object | Content | Sub-task |
 |--------|---------|----------|
 | User | `username`, `email`, `firstName`, `lastName`; `enabled = true`; required action `UPDATE_PASSWORD`; **no credentials** | S8 |
-| Realm-role mappings | Add / remove realm roles named like our roles; picked from the user's available realm roles (S8) | S8, S10 |
+| Realm roles marked `cceAdmin=true` | One per role, fields as attributes (§8.5); created and deleted by `/roles`; attributes changed by `PUT /roles/{id}` | S16 |
+| Realm-role mappings | Add / remove our realm roles; picked from the user's available realm roles (S8). Since S16 the only record of who holds which role; realm roles that aren't ours are never removed | S8, S10, S16 |
 | Enabled flag | `false` for INACTIVE / LOCKED, `true` for ACTIVE | S10 |
 | Client roles `menu:<key>` on client `cce-admin-service` | One per menu, fields as attributes (§8.4); created, changed and deleted by `/menus` and the startup seed | S15 |
 | Composites of a realm role | The `menu:*` client roles the role's users see; set by `PUT /roles/{id}/menus`, emptied when the role is deleted | S15 |
 
-Realm roles themselves are created and deleted by the gateway's sync, never by this service (D4).
+Since S16 the service creates and deletes its realm roles itself; the gateway's sync only writes a
+realm role's `description` from its rules, and deletes realm roles that have no `api_permissions`
+row (D4).
 
 ### 8.4 Menus in Keycloak (S15)
 
@@ -610,12 +629,34 @@ prefix are not menus. The id of that client role is the menu's id in the API.
 | `sortOrder` | Integer as text | `20` |
 | `isActive` | `true` / `false` | `true` |
 
-**Role → menus:** the realm role named like the role (D9) contains the role's `menu:*` client roles
-(Keycloak composites). Deleting a menu takes it out of every role; deleting a role first empties its
-realm role, so a later role with the same name starts without menus. A role whose realm role isn't in
-Keycloak yet (its gateway sync failed) has no menus: `GET /roles/{id}/menus` → `[]`, `PUT` → 502.
+**Role → menus:** the role's realm role (§8.5) contains the role's `menu:*` client roles (Keycloak
+composites). Deleting a menu takes it out of every role; deleting a role deletes its realm role, and
+its menus go with it, so a later role with the same name starts without menus.
 
 **What Keycloak doesn't keep:** `created_at` / `updated_at` of menus and of role → menu links.
+
+### 8.5 Roles in Keycloak (S16)
+
+A role is a Keycloak **realm role** marked `cceAdmin=true`; its id is the role's id in the API. Read
+by `RoleCatalog`. Realm roles without the mark are not ours and never appear in `/roles`, in a user's
+`roles` or in `/me`: Keycloak's own (`default-roles-cce`, `offline_access`, `uma_authorization`) and
+the gateway's capability roles (e.g. `COLLECTOR_EVENTS_WRITE`).
+
+| Attribute | Holds | Example |
+|-----------|-------|---------|
+| `cceAdmin` | `true`: one of this service's roles | `true` |
+| `displayName` | Name shown in the console | `Facility Admin` |
+| `description` | Our description; **absent** when the role has none. The realm role's own `description` field belongs to the gateway sync, which overwrites it with the role's rules | `Runs one facility` |
+| `isSystem` | `true` only for `SUPER_ADMIN` | `false` |
+| `createdAt`, `updatedAt` | ISO-8601 instants | `2026-12-18T09:30:00.123456Z` |
+
+**User → roles:** the user's realm role mappings. `GET /users` reads the users of each of our roles
+(one call per role); `GET /users/{id}`, `PUT /users/{id}/roles` and `/me` read that user's own
+mappings. Deactivating a user keeps them (B-34). `ROLE_IN_USE` = any Keycloak user holds the realm
+role, enabled or not.
+
+**Locks:** saving a role's menus or permissions takes `pg_advisory_xact_lock` on the role id for its
+transaction (`RoleLock`), so "a double click saves once" holds without a roles table.
 
 ## 9. Audit Actions Reference
 

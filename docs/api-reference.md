@@ -144,9 +144,10 @@ has an **Authorize** button: paste a token once and "Try it out" sends it (S2a).
 
 ### 3.2 Current user
 
-Both endpoints read the caller's roles from `user_roles` in the DB, **not** from the token, so a
-role change shows on the caller's next request with the same token (S12). Neither writes an audit
-row or calls Keycloak or the gateway. The caller is the local user whose `keycloak_id` is the
+Both endpoints read the caller's roles from Keycloak (the user's realm role mappings, only the
+realm roles marked `cceAdmin=true`, since S16), **not** from the token, so a role change shows on the
+caller's next request with the same token (S12). Neither writes an audit row or calls the gateway.
+Keycloak not reachable → 502 `KEYCLOAK_SYNC_FAILED` `Keycloak error: <reason>.` The caller is the local user whose `keycloak_id` is the
 token's `sub`; an INACTIVE or LOCKED caller gets the S3 `403` before either endpoint runs.
 
 Through the gateway, a role needs a `GET` row for each: new roles get `GET /admin/v1/me/**`, which
@@ -173,7 +174,7 @@ The caller's profile (B-20).
 }
 ```
 
-`roles` = role names from `user_roles`, A→Z; `[]` if the user has none. `email`, `firstName`,
+`roles` = names of the caller's roles in Keycloak (ours only; `default-roles-cce` and gateway capability roles are left out), A→Z; `[]` if the user has none. `email`, `firstName`,
 `lastName` are added to the PRD's shape so a console header can show a name (S12 rule a). `status`
 and `lastLoginAt` are not returned: only an ACTIVE user gets here, and the security filter has just
 moved `lastLoginAt` to this login.
@@ -184,8 +185,8 @@ The menu tree for the union of the caller's roles (B-21). A console builds its s
 
 | Rule | Source |
 |------|--------|
-| Union of the menus of all the caller's roles; each menu once. Roles from our table; their menus from Keycloak, inside the realm role of the same name (S15) | B-21 |
-| A role whose realm role isn't in Keycloak yet adds no menus | S15 |
+| Union of the menus of all the caller's roles; each menu once. Roles and their menus from Keycloak: each role's menus are inside its realm role (S15, S16) | B-21 |
+| A realm role that isn't ours (no `cceAdmin=true`) adds no menus | S16 |
 | `DETAIL` items nested under their `NAV` parent in `children` | B-21 |
 | Sorted by `sortOrder`, then `key`, both for the NAV list and inside each `children` | B-21, S12 rule e |
 | Inactive menus not returned; an inactive NAV hides its DETAIL children too | B-21, S12 rule c |
@@ -256,7 +257,7 @@ List users with filters and paging (B-30, B-04).
 | `facilityScope` | Exact, case-sensitive match |
 
 Filters combine with AND. Sorted by username A→Z. INACTIVE and LOCKED users are included unless
-`status` is given. Each user's `roles` are A→Z by name; a page's roles are read in one query.
+`status` is given. Each user's `roles` are A→Z by name; they come from Keycloak, one call per role of ours (S16).
 
 **Response 200:**
 
@@ -311,7 +312,7 @@ link with reset password (S8 rule a, B-36). A new user is always `ACTIVE`.
 0. Checks, DB only: body valid? roles exist? email / username free?   no → 400 / 409, Keycloak not called
 1. Keycloak: create account                                           fails → nothing created
 2. Keycloak: assign realm roles                                      ─┐ fails → delete the Keycloak
-3. DB, one transaction: users + user_roles + audit USER_CREATED      ─┘ account once, record, 502
+3. DB, one transaction: users + audit USER_CREATED                   ─┘ account once, record, 502
 4. 201 Created
 ```
 
@@ -382,8 +383,8 @@ Change status, mirrored to Keycloak (B-34, S10).
 
 **Request body:** `{ "status": "ACTIVE" | "INACTIVE" | "LOCKED" }`
 
-| Status change | Keycloak | `user_roles` | Audit |
-|---------------|----------|--------------|-------|
+| Status change | Keycloak | Role mappings | Audit |
+|---------------|----------|---------------|-------|
 | → `INACTIVE` | `enabled = false` | kept (re-activation restores access) | `USER_DEACTIVATED` |
 | → `LOCKED` | `enabled = false` (same as INACTIVE; only the label differs) | kept | `USER_LOCKED` |
 | → `ACTIVE` | `enabled = true` | unchanged | `USER_ACTIVATED` |
@@ -424,7 +425,7 @@ Audit before/after: `{roles: [names A–Z]}`.
 | 400 | `VALIDATION_ERROR` | `[]` or a `null` item; unknown `roleId` (`Unknown role id(s): <ids>. Nothing was changed.`); the caller's own roles (`You can't change your own roles. Ask another administrator.`) |
 | 404 | `USER_NOT_FOUND` | Unknown id |
 | 502 | `KEYCLOAK_SYNC_FAILED` | First Keycloak call failed → nothing changed, no audit, WARN log |
-| 502 | `KEYCLOAK_SYNC_FAILED` | Assign succeeded, then remove or our save failed → `user_roles` unchanged, `USER_ROLES_UPDATE_FAILED` recorded with the failed step |
+| 502 | `KEYCLOAK_SYNC_FAILED` | Assign succeeded, then remove or our save failed → Keycloak partly changed, `USER_ROLES_UPDATE_FAILED` recorded with the failed step |
 
 #### POST /users/{id}/reset-password
 
@@ -452,8 +453,9 @@ is half done between the two systems.
 
 #### GET /roles
 
-Paginated list (§2.2), A to Z by `name`. Only roles in our `roles` table are listed; `api_permissions`
-rows of other kinds (e.g. `COLLECTOR_EVENTS_WRITE`) are not (D11). Each item is a `RoleResponse`:
+Paginated list (§2.2), A to Z by `name`. Only Keycloak realm roles marked `cceAdmin=true` are listed
+(since S16); other realm roles (`default-roles-cce`, gateway capability roles such as
+`COLLECTOR_EVENTS_WRITE`) are not (D11, D15 rule 1). Ids are Keycloak role ids. Each item is a `RoleResponse`:
 `id`, `name`, `displayName`, `description` (null if none), `isSystem`, `createdAt`, `updatedAt`.
 
 #### GET /roles/{id}
@@ -475,20 +477,25 @@ Create a role (B-40, S6).
 | `displayName` | string | Yes | Not blank, max 255 |
 | `description` | string | No | No limit; blank is stored as none |
 
-An `isSystem` field in the body is ignored; created roles are always `is_system = false`.
+An `isSystem` field in the body is ignored; created roles are always `isSystem=false`.
 
 **Order:**
 
 ```
 1. Validate the body                                           no  → 400 VALIDATION_ERROR
-2. name already in roles?                                      yes → 409 DUPLICATE_ROLE_NAME
+2. name already one of our roles?                              yes → 409 DUPLICATE_ROLE_NAME
 3. name already a permission_name in api_permissions?          yes → 409 DUPLICATE_ROLE_NAME (D11 message)
-4. One transaction: role + default permission row
-   (<NAME>, GET, /admin/v1/me/**) + audit ROLE_CREATED                              (D4, D6, S12)
-   (another request created the name in between → uk_roles_name → 409, nothing saved)
-5. Commit, then gateway sync → realm role <NAME> created in Keycloak
+4. name already any other Keycloak realm role?                 yes → 409 DUPLICATE_ROLE_NAME
+                                                                     "Keycloak already has a role named …"
+5. Keycloak: create realm role <NAME> with its attributes (cceAdmin, displayName, description,
+   isSystem, createdAt, updatedAt)                                                   (D15 rule 4)
+   (another request created the name in between → 409, nothing saved)
+6. One transaction: default permission row (<NAME>, GET, /admin/v1/me/**)
+   + audit ROLE_CREATED                                                             (D4, D6, S12)
+                                                               fails → realm role deleted once, 500
+7. Commit, then gateway sync → the gateway writes the realm role's description
                                                                fails → 502, role stays saved (D3)
-6. 201 Created with the role
+8. 201 Created with the role
 ```
 
 The sync runs only after the commit: the gateway reads the table over its own connection and would
@@ -498,7 +505,7 @@ not see uncommitted rows. Locally, the stand-in gateway (developer-setup §10.1)
 |--------|------|------|
 | 201 | — | Created and synced; body = `RoleResponse` |
 | 400 | `VALIDATION_ERROR` | Bad name format or length, missing / blank / too long `displayName` |
-| 409 | `DUPLICATE_ROLE_NAME` | Name taken by a role (also when two requests race: one 201, one 409, never 500), or by an existing permission set in the gateway |
+| 409 | `DUPLICATE_ROLE_NAME` | Name taken by a role (also when two requests race: one 201, one 409, never 500), by an existing permission set in the gateway, or by any other Keycloak realm role |
 | 502 | `KEYCLOAK_SYNC_FAILED` | Saved, but sync failed — `Role created. <cause> Retry with POST /admin/v1/roles/<id>/sync.` (the real id) |
 
 #### PUT /roles/{id}
@@ -530,23 +537,23 @@ name could be edited.
 
 #### DELETE /roles/{id}
 
-Delete a role that no user holds (B-40, D10).
+Delete a role that no user holds (B-40, D10; on Keycloak since S16, D15 rule 5).
 
 ```
 Checks (read only, first failure stops):
- 1. Role exists?                                         no  → 404 ROLE_NOT_FOUND
+ 1. Role exists (realm role with that id, ours)?         no  → 404 ROLE_NOT_FOUND
  2. System role?                                         yes → 409 SYSTEM_ROLE_IMMUTABLE
- 3. Any user_roles rows (ACTIVE, INACTIVE or LOCKED)?    yes → 409 ROLE_IN_USE
+ 3. Any Keycloak user holds the realm role?              yes → 409 ROLE_IN_USE
+    (enabled or not; also users made outside this service)
 
 Write (one DB transaction):
- 4. delete api_permissions WHERE permission_name = role name (and any role_menus rows left from before S15)
- 5. delete the role       (a user got the role in between → fk_user_roles_role → 409 ROLE_IN_USE, nothing deleted)
- 6. take every menu out of the realm role in Keycloak (a failure rolls 4–5 back → 502)
- 7. audit ROLE_DELETED, before = {role, menus (keys, read from Keycloak), permissions}
+ 4. delete api_permissions WHERE permission_name = role name
+ 5. audit ROLE_DELETED, before = {role, menus (keys, read from Keycloak), permissions}
+ 6. Keycloak: delete the realm role; its menus go with it (a failure rolls 4–5 back → 502)
 
 After commit:
- 8. Gateway sync → gateway deletes realm role <NAME> in Keycloak
- 9. 204 No Content
+ 7. Gateway sync → the gateway drops the role's rules
+ 8. 204 No Content
 ```
 
 INACTIVE users count as "in use": their roles are kept for re-activation, so the admin must first
@@ -557,21 +564,21 @@ remove the role from them.
 | 204 | — | Deleted and synced |
 | 404 | `ROLE_NOT_FOUND` | Unknown id |
 | 409 | `SYSTEM_ROLE_IMMUTABLE` | System role |
-| 409 | `ROLE_IN_USE` | Held by any user (also when a user gets it during the delete) |
-| 502 | `KEYCLOAK_SYNC_FAILED` | Deleted, but sync failed (D10 message, §5.4; the gateway's reason is in the WARN log). `/roles/{id}/sync` can't be used (the role is gone); the next successful sync of **any** role cleans Keycloak |
+| 409 | `ROLE_IN_USE` | Held by any Keycloak user |
+| 502 | `KEYCLOAK_SYNC_FAILED` | Deleted, but sync failed (D10 message, §5.4; the gateway's reason is in the WARN log). `/roles/{id}/sync` can't be used (the role is gone); the gateway keeps the role's rules until the next successful sync of **any** role |
 
 ---
 
 ### 3.5 Role → menus
 
 Role → menu is a soft control: no gateway call (S7). Since S15 a role's menus are kept in Keycloak,
-inside the realm role that has the role's name (data dictionary §8.4).
+inside the role's realm role (data dictionary §8.4); since S16 the role is found by its id, which is
+that realm role's id. A realm role that isn't ours → 404 `ROLE_NOT_FOUND`.
 
 #### GET /roles/{id}/menus
 
 **Response 200:** a flat list of `{id, key, label, type, parentId}`, in sidebar order (`sortOrder`,
-then `key`). A role without menus → `data: []`, and so does a role whose realm role isn't in Keycloak yet
-(its gateway sync failed).
+then `key`). A role without menus → `data: []`.
 
 ```json
 {
@@ -601,8 +608,7 @@ then `key`). A role without menus → `data: []`, and so does a role whose realm
 | DETAIL without its NAV parent | Saved, with a warning in `data.warnings` (B-41). The warning is shown on every save while it holds, also when nothing changed |
 | System role | 409 `SYSTEM_ROLE_IMMUTABLE` |
 | Only the difference is written | New menus are added to the realm role first, then the old ones are taken out; menus that stay are not touched |
-| Role not in Keycloak yet | 502 — its realm role is created by the gateway sync; retry `POST /roles/{id}/sync`, then save again. Nothing changed |
-| Same save sent twice at once (double click) | The role row is locked for the save, so the second waits, finds the same set and answers `200` without an audit row |
+| Same save sent twice at once (double click) | The save takes a Postgres advisory lock on the role id (S16), so the second waits, finds the same set and answers `200` without an audit row |
 | Two admins at once (known, accepted) | A save racing a delete of the same role can answer `500`, and one racing a delete of one of its menus `502`; repeating the request gives the right answer |
 
 **Check order** (first failure stops; nothing is written until all pass):
@@ -612,9 +618,8 @@ then `key`). A role without menus → `data: []`, and so does a role whose realm
 1. Role exists?                                        no  → 404 ROLE_NOT_FOUND
 2. System role?                                        yes → 409 SYSTEM_ROLE_IMMUTABLE (even with unknown ids)
 3. Every menu id exists?                               no  → 400 VALIDATION_ERROR naming them
-4. Realm role in Keycloak?                             no  → 502 KEYCLOAK_SYNC_FAILED, nothing changed
-5. Same set as now?                                    yes → 200, nothing written, no audit
-6. Add new menus to the realm role, take out removed ones, audit ROLE_MENUS_UPDATED → 200
+4. Same set as now?                                    yes → 200, nothing written, no audit
+5. Add new menus to the realm role, take out removed ones, audit ROLE_MENUS_UPDATED → 200
 ```
 
 The reply's `menus` are the saved set in sidebar order (as `GET`).
@@ -641,7 +646,6 @@ The reply's `menus` are the saved set in sidebar order (as `GET`).
 | 400 | `VALIDATION_ERROR` | `menuIds` missing or containing `null`; an item or the URL `id` not a UUID; unknown menu id (the message names the ids) |
 | 404 | `ROLE_NOT_FOUND` | Unknown role |
 | 409 | `SYSTEM_ROLE_IMMUTABLE` | System role |
-| 502 | `KEYCLOAK_SYNC_FAILED` | `Role not in Keycloak yet. Retry POST /admin/v1/roles/<id>/sync, then save the menus again. Nothing was changed.` |
 | 502 | `KEYCLOAK_SYNC_FAILED` | Adding worked but taking out failed: `Menus only partly saved: …` (or `Menus not changed: …` when nothing was added); save the same list again |
 | 502 | `KEYCLOAK_SYNC_FAILED` | Keycloak can't be reached: `Keycloak error: <reason>.` |
 
@@ -707,8 +711,8 @@ The same (method, uriPattern) sent more than once is saved once; the first one i
 
 ```
 1. Body valid? (checked before the service runs)  no  → 400 VALIDATION_ERROR
-2. Role exists? The role row is locked until the commit, so a second save
-   of the same role (e.g. a double click) waits and then sees the saved rows   no  → 404 ROLE_NOT_FOUND
+2. Role exists? An advisory lock on the role id is held until the commit, so a
+   second save of the same role (e.g. a double click) waits and sees the saved rows   no  → 404 ROLE_NOT_FOUND
 3. System role?                                   yes → 409 SYSTEM_ROLE_IMMUTABLE (even with [])
 4. List empty?                                    yes → 400 VALIDATION_ERROR                 (D4)
 5. No GET row matching /admin/v1/me/menus?        yes → 400 VALIDATION_ERROR, D6 message     (D6)
@@ -1058,7 +1062,7 @@ The message always says what **was** saved, so the caller knows what to retry.
 | `POST /roles` | `Role created. <cause> Retry with POST /admin/v1/roles/<id>/sync.` (the real id) |
 | `PUT /roles/{id}/permissions` | `Permissions saved. <cause> Retry with POST /admin/v1/roles/{id}/sync.` |
 | `POST /roles/{id}/sync` | `Sync failed. <cause> Retry with POST /admin/v1/roles/{id}/sync.` |
-| `DELETE /roles/{id}` | `Role deleted. Keycloak still has realm role <NAME> until the next successful sync of any role. No user in this service holds it.` |
+| `DELETE /roles/{id}` | `Role deleted. Gateway sync failed: <reason> The gateway keeps the rules of <NAME> until the next successful sync of any role; no token carries the role any more.` |
 
 **Keycloak call failed** (D8, S8, S9, S10):
 

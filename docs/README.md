@@ -1,8 +1,8 @@
 # cce-admin-service — Design Docs
 
-Backend for the CCE v2 Admin Module: users, roles, menus and API permissions. Menus are kept in
-Keycloak; users and roles move there next (S16–S17); Postgres keeps the API permissions and the audit
-log.
+Backend for the CCE v2 Admin Module: users, roles, menus and API permissions. Menus, roles and
+who holds which role are kept in Keycloak; users move there next (S17); Postgres keeps the API
+permissions and the audit log.
 
 ## Documentation
 
@@ -41,13 +41,13 @@ evidence behind each one.
 | D1 | Resolved | `api_permissions.id` is `BIGSERIAL` (a number), not UUID, because the gateway reads it as a number. The other 6 tables use UUID |
 | D2 | Resolved | Our Flyway creates `api_permissions` only if it doesn't exist, in the shape the gateway and the server seed use, and never alters it |
 | D3 | Resolved | Gateway sync: only `200` + `success:true` is success. Anything else (206, 500, other status, refused, no reply in 10s) → 502 `KEYCLOAK_SYNC_FAILED`; the DB change is kept and the message says what was saved; retry with `POST /admin/v1/roles/{id}/sync`. Local gateway: `http://localhost:8095` |
-| D4 | Resolved | Every role always has at least one permission row. `POST /roles` adds `GET /admin/v1/me/**` (covers `/me` and `/me/menus`) and syncs, so the role exists in Keycloak from the start; an empty permission list is rejected (400) |
+| D4 | Resolved | Every role always has at least one permission row. `POST /roles` adds `GET /admin/v1/me/**` (covers `/me` and `/me/menus`) and syncs; since S16 the service creates the role's realm role itself, before the row; an empty permission list is rejected (400) |
 | D5 | Resolved | First admin: Flyway seeds the `SUPER_ADMIN` role and its `/admin/v1/**` rows; at startup the service finds the user named in `BOOTSTRAP_ADMIN_USERNAME` in Keycloak and links it. If that fails it logs an ERROR and keeps running |
 | D6 | Resolved | Every role must keep a `GET` row matching `/admin/v1/me/menus`, or its users can't load their sidebar; saving permissions without it → 400. New roles get `GET /admin/v1/me/**`, which covers both `/me` and `/me/menus` |
 | D7 | Resolved | `last_login_at` is taken from the token's `auth_time` by the security filter when it is newer; it never blocks a request and writes no audit row |
 | D8 | Resolved | A change that succeeds in Keycloak but not in the DB (or the reverse) → 502, an ERROR log line and a `*_FAILED` audit row. Create user is undone once (the new Keycloak account is deleted); other cases are fixed by hand, with the DB as the source of truth |
 | D9 | Resolved | A role's name can never change. `PUT /roles/{id}` with the same name is fine, a different name → 400; a system role → 409 first |
-| D10 | Resolved | A role can be deleted only when no user holds it (INACTIVE users count). Its permission rows go in the same transaction and its menus are taken out of its Keycloak realm role before the commit, then sync; if the sync fails, the next successful sync of any role cleans Keycloak |
+| D10 | Resolved | A role can be deleted only when no Keycloak user holds it (disabled users count). Its permission rows go in one transaction, and the service deletes its realm role (its menus go with it) just before the commit, then syncs; if the sync fails, the gateway keeps the role's rules until the next successful sync of any role |
 | D11 | Resolved | `permission_name` = the role's name (a job role). Rows with other names, such as `COLLECTOR_EVENTS_WRITE`, are never read or changed; a new role can't take a name already used there (409) |
 | D12 | Resolved | Every error is `{error:{code,message}}`. Four codes added to the PRD's list (`NOT_FOUND`, `METHOD_NOT_ALLOWED`, `UNSUPPORTED_MEDIA_TYPE`, `INTERNAL_ERROR`). A 500 carries a reference id that is also on the ERROR log line; internal details never reach the caller |
 | D13 | **Open** (Q4) | Keycloak realm roles (PRD) or client roles (the deployed gateway)? Working default: realm roles. Must be answered before the dev deploy (iteration 2) |
@@ -56,7 +56,7 @@ evidence behind each one.
 
 ### Sub-tasks
 
-Built in this order (PRD milestones in brackets). S0–S15 are built; S16–S19 are planned.
+Built in this order (PRD milestones in brackets). S0–S16 are built; S17–S19 are planned.
 
 | # | Sub-task |
 |---|----------|
@@ -78,7 +78,7 @@ Built in this order (PRD milestones in brackets). S0–S15 are built; S16–S19 
 | S13 | End-to-end run of the PRD scenarios through a local gateway (E2E) |
 | S14 | Keycloak groundwork: user profile fields, service-account roles, Keycloak client calls, real Keycloak in tests (D15) — done |
 | S15 | Menus and role → menus in Keycloak (D15) — done |
-| S16 | Roles in Keycloak (D15) — planned |
+| S16 | Roles and user → roles in Keycloak (D15) — done |
 | S17 | Users in Keycloak (D15) — planned |
 | S18 | Security, `/me`, audit actor without our user table (D15) — planned |
 | S19 | Drop the old tables (D15) — planned |
