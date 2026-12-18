@@ -13,14 +13,13 @@ import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.GatewaySyncException;
 import org.openphc.cce.admin.dto.PermissionRow;
 import org.openphc.cce.admin.dto.PermissionSnapshot;
+import org.openphc.cce.admin.dto.RoleResponse;
 import org.openphc.cce.admin.dto.RolePermissionsRequest;
 import org.openphc.cce.admin.dto.RolePermissionsSnapshot;
 import org.openphc.cce.admin.entity.ApiPermission;
-import org.openphc.cce.admin.entity.Role;
 import org.openphc.cce.admin.error.ApiException;
 import org.openphc.cce.admin.error.ErrorCode;
 import org.openphc.cce.admin.repository.ApiPermissionRepository;
-import org.openphc.cce.admin.repository.RoleRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -39,16 +38,18 @@ public class RolePermissionService {
 	// The same matcher the gateway uses, so a pattern is read here exactly as the gateway reads it
 	private static final AntPathMatcher PATHS = new AntPathMatcher();
 
-	private final RoleRepository roleRepository;
+	private final RoleCatalog roleCatalog;
+	private final RoleLock roleLock;
 	private final ApiPermissionRepository apiPermissionRepository;
 	private final AuditWriter auditWriter;
 	private final GatewaySyncClient gatewaySyncClient;
 	private final TransactionTemplate newTransaction;
 
-	public RolePermissionService(RoleRepository roleRepository, ApiPermissionRepository apiPermissionRepository,
-			AuditWriter auditWriter, GatewaySyncClient gatewaySyncClient,
-			PlatformTransactionManager transactionManager) {
-		this.roleRepository = roleRepository;
+	public RolePermissionService(RoleCatalog roleCatalog, RoleLock roleLock,
+			ApiPermissionRepository apiPermissionRepository, AuditWriter auditWriter,
+			GatewaySyncClient gatewaySyncClient, PlatformTransactionManager transactionManager) {
+		this.roleCatalog = roleCatalog;
+		this.roleLock = roleLock;
 		this.apiPermissionRepository = apiPermissionRepository;
 		this.auditWriter = auditWriter;
 		this.gatewaySyncClient = gatewaySyncClient;
@@ -57,13 +58,12 @@ public class RolePermissionService {
 	}
 
 	/** The role's rows, oldest first: the order they were saved in. */
-	@Transactional(readOnly = true)
 	public List<PermissionSnapshot> get(UUID roleId) {
-		Optional<Role> found = roleRepository.findById(roleId);
+		Optional<RoleResponse> found = roleCatalog.findById(roleId);
 		if (found.isEmpty()) {
 			throw RoleService.notFound(roleId);
 		}
-		return rowsOf(found.get().getName());
+		return rowsOf(found.get().name());
 	}
 
 	/**
@@ -87,7 +87,7 @@ public class RolePermissionService {
 	 */
 	public void sync(UUID roleId) {
 		// An unknown id never starts a sync
-		if (!roleRepository.existsById(roleId)) {
+		if (roleCatalog.findById(roleId).isEmpty()) {
 			throw RoleService.notFound(roleId);
 		}
 		try {
@@ -102,14 +102,15 @@ public class RolePermissionService {
 	private Saved replaceRows(UUID roleId, List<PermissionRow> sent) {
 		// Locked: a second save of the same role (e.g. a double click) waits here until this one commits,
 		// then sees the saved rows
-		Optional<Role> found = roleRepository.findLockedById(roleId);
+		roleLock.lock(roleId);
+		Optional<RoleResponse> found = roleCatalog.findById(roleId);
 		if (found.isEmpty()) {
 			throw RoleService.notFound(roleId);
 		}
-		Role role = found.get();
+		RoleResponse role = found.get();
 		// Before the list checks: nothing about a system role may change, so its list is not worth checking
 		if (role.isSystem()) {
-			throw RoleService.systemRole(role.getName());
+			throw RoleService.systemRole(role.name());
 		}
 		if (sent.isEmpty()) {
 			throw invalid("A role needs at least one permission: GET /admin/v1/me/menus, so its users can load"
@@ -122,7 +123,7 @@ public class RolePermissionService {
 
 		List<PermissionRow> wanted = withoutRepeats(sent);
 		// Only the rows named after this role; other permission sets in the table are never touched
-		List<ApiPermission> current = apiPermissionRepository.findByPermissionNameOrderById(role.getName());
+		List<ApiPermission> current = apiPermissionRepository.findByPermissionNameOrderById(role.name());
 		if (keysOfRows(wanted).equals(keysOfEntities(current))) {
 			// Same list as now: nothing to save, nothing to audit and nothing to sync
 			return new Saved(snapshotsOf(current), false);
@@ -132,14 +133,14 @@ public class RolePermissionService {
 		apiPermissionRepository.deleteAll(current);
 		for (PermissionRow row : wanted) {
 			// The name always comes from the role in the URL, never from the body
-			apiPermissionRepository.save(new ApiPermission(role.getName(), row.httpMethod(), row.uriPattern(),
+			apiPermissionRepository.save(new ApiPermission(role.name(), row.httpMethod(), row.uriPattern(),
 					row.description(), row.resourceCategory()));
 		}
 		// Write now rather than at commit, so a database error surfaces here
 		apiPermissionRepository.flush();
 
 		// Inserted in the order sent, so by id they come back in that order
-		List<PermissionSnapshot> saved = rowsOf(role.getName());
+		List<PermissionSnapshot> saved = rowsOf(role.name());
 		auditWriter.record(AuditAction.ROLE_PERMISSIONS_UPDATED, ENTITY_TYPE, roleId.toString(), before,
 				auditSnapshot(saved));
 		return new Saved(saved, true);

@@ -23,6 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.client.KeycloakClient;
+import org.openphc.cce.admin.support.KeycloakRoles;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -59,8 +62,8 @@ class RolePermissionRaceTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
 		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
@@ -76,6 +79,9 @@ class RolePermissionRaceTest {
 	@Autowired
 	private JdbcTemplate jdbc;
 
+	@Autowired
+	private KeycloakClient keycloakClient;
+
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
 
@@ -87,8 +93,7 @@ class RolePermissionRaceTest {
 	void insertAdminAndRole() {
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
-		roleId = jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES ('NURSE', 'Nurse') RETURNING id",
-				UUID.class);
+		roleId = KeycloakRoles.create(keycloakClient, "NURSE", "Nurse", null);
 		jdbc.update("INSERT INTO api_permissions (permission_name, http_method, uri_pattern)"
 				+ " VALUES ('NURSE', 'GET', '/admin/v1/me/menus')");
 	}
@@ -97,7 +102,7 @@ class RolePermissionRaceTest {
 	void removeTestRows() {
 		jdbc.update("DELETE FROM audit_log");
 		jdbc.update("DELETE FROM api_permissions WHERE permission_name = 'NURSE'");
-		jdbc.update("DELETE FROM roles WHERE id = ?", roleId);
+		keycloakClient.deleteRealmRole(roleId.toString());
 		jdbc.update("DELETE FROM users");
 	}
 
