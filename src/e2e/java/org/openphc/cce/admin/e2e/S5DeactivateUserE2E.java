@@ -85,7 +85,7 @@ class S5DeactivateUserE2E {
 		assertThat(keycloak.isEnabled(keycloakId)).as("Keycloak account enabled").isFalse();
 	}
 
-	/** Our DB: INACTIVE, the role kept for re-activation, one audit row. */
+	/** INACTIVE in our DB, the role kept in Keycloak for re-activation, one audit row. */
 	@Test
 	@Order(4)
 	void statusIsInactiveAndRolesAreKept() {
@@ -93,8 +93,7 @@ class S5DeactivateUserE2E {
 
 		assertThat(db.column("SELECT status FROM users WHERE id = ?", id)).as("users.status")
 				.containsExactly("INACTIVE");
-		assertThat(db.count("SELECT count(*) FROM user_roles WHERE user_id = ?", id)).as("user_roles kept")
-				.isEqualTo(1);
+		assertThat(keycloak.realmRolesOf(keycloakId)).as("realm role kept in Keycloak").contains(role);
 		assertThat(db.count("SELECT count(*) FROM audit_log WHERE action = 'USER_DEACTIVATED' AND entity_id = ?",
 				userId)).as("USER_DEACTIVATED audit rows").isEqualTo(1);
 	}

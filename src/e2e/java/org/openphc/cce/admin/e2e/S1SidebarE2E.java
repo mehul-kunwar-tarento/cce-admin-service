@@ -13,7 +13,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.openphc.cce.admin.e2e.support.Api;
-import org.openphc.cce.admin.e2e.support.Db;
 import org.openphc.cce.admin.e2e.support.Keycloak;
 import org.openphc.cce.admin.e2e.support.Reply;
 
@@ -29,7 +28,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 class S1SidebarE2E {
 
 	private final Api gateway = Api.gateway();
-	private final Db db = new Db();
 	private final Keycloak keycloak = new Keycloak();
 
 	// New on every run, so earlier runs never get in the way
@@ -94,9 +92,27 @@ class S1SidebarE2E {
 		assertThat(keysOf(reply.json().path("data"))).as("sidebar menus").containsExactly("dashboard", "compliance");
 	}
 
+	/** A menu's id (its Keycloak id), read from GET /menus the way the console does. */
 	private String menuId(String key) {
-		List<String> ids = db.column("SELECT id FROM menus WHERE key = ?", key);
-		return ids.get(0);
+		Reply reply = gateway.get("/admin/v1/menus", adminToken);
+		assertThat(reply.status()).as("GET /menus").isEqualTo(200);
+		String id = findMenuId(reply.json().path("data"), key);
+		assertThat(id).as("menu " + key + " in GET /menus").isNotNull();
+		return id;
+	}
+
+	// GET /menus is a tree: NAVs at the top, their DETAILs in children
+	private String findMenuId(JsonNode menus, String key) {
+		for (JsonNode menu : menus) {
+			if (key.equals(menu.path("key").asText())) {
+				return menu.path("id").asText();
+			}
+			String inChildren = findMenuId(menu.path("children"), key);
+			if (inChildren != null) {
+				return inChildren;
+			}
+		}
+		return null;
 	}
 
 	/** The key of every top-level sidebar item, in the order the reply gives them. */

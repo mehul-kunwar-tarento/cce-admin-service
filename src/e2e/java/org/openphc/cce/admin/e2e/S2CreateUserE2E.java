@@ -90,15 +90,13 @@ class S2CreateUserE2E {
 				.as("our row points at that Keycloak account").containsExactly(keycloakId);
 	}
 
-	/** Our DB: one user row, one link per role, one audit row. */
+	/** Our DB: one user row and one audit row; the role links are only in Keycloak (checked above). */
 	@Test
 	@Order(4)
-	void ourDatabaseHasTheUserLinksAndAudit() {
+	void ourDatabaseHasTheUserAndAudit() {
 		UUID id = UUID.fromString(userId);
 
 		assertThat(db.column("SELECT status FROM users WHERE id = ?", id)).as("users row").containsExactly("ACTIVE");
-		assertThat(db.count("SELECT count(*) FROM user_roles WHERE user_id = ?", id)).as("user_roles rows")
-				.isEqualTo(2);
 		assertThat(db.count("SELECT count(*) FROM audit_log WHERE action = 'USER_CREATED' AND entity_id = ?", userId))
 				.as("USER_CREATED audit rows").isEqualTo(1);
 	}

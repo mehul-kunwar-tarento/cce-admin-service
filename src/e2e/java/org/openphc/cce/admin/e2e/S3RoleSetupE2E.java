@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer;
@@ -16,6 +15,8 @@ import org.openphc.cce.admin.e2e.support.Api;
 import org.openphc.cce.admin.e2e.support.Db;
 import org.openphc.cce.admin.e2e.support.Keycloak;
 import org.openphc.cce.admin.e2e.support.Reply;
+
+import com.fasterxml.jackson.databind.JsonNode;
 
 /**
  * Scenario S3: an admin creates and sets up a role, and the gateway enforces it.
@@ -56,14 +57,15 @@ class S3RoleSetupE2E {
 		assertThat(reply.status()).as("POST /roles").isEqualTo(201);
 		roleId = reply.json().path("data").path("id").asText();
 
-		assertThat(db.count("SELECT count(*) FROM roles WHERE name = ?", role)).as("roles rows").isEqualTo(1);
 		assertThat(db.column("SELECT http_method || ' ' || uri_pattern FROM api_permissions WHERE permission_name = ?",
 				role)).as("default permission row").containsExactly("GET /admin/v1/me/**");
 		assertThat(auditRows("ROLE_CREATED")).as("ROLE_CREATED audit rows").isEqualTo(1);
 		assertThat(keycloak.realmRoleExists(role)).as("realm role in Keycloak").isTrue();
+		assertThat(keycloak.realmRoleId(role)).as("role id = Keycloak id").isEqualTo(roleId);
+		assertThat(keycloak.isMarkedAsOurs(role)).as("marked cceAdmin=true").isTrue();
 	}
 
-	/** Flow 2: two role_menus rows and one audit row; no sync needed. */
+	/** Flow 2: the realm role holds the two menus, and one audit row; no sync needed. */
 	@Test
 	@Order(2)
 	void giveItMenus() {
@@ -74,8 +76,8 @@ class S3RoleSetupE2E {
 				Map.of("menuIds", List.of(dashboard, compliance)));
 
 		assertThat(reply.status()).as("PUT /roles/{id}/menus").isEqualTo(200);
-		assertThat(db.count("SELECT count(*) FROM role_menus WHERE role_id = ?", UUID.fromString(roleId)))
-				.as("role_menus rows").isEqualTo(2);
+		assertThat(keycloak.menuKeysOf(role)).as("menus inside the realm role")
+				.containsExactly("compliance", "dashboard");
 		assertThat(auditRows("ROLE_MENUS_UPDATED")).as("ROLE_MENUS_UPDATED audit rows").isEqualTo(1);
 	}
 
@@ -143,8 +145,26 @@ class S3RoleSetupE2E {
 		return db.count("SELECT count(*) FROM audit_log WHERE action = ? AND entity_id = ?", action, roleId);
 	}
 
+	/** A menu's id (its Keycloak id), read from GET /menus the way the console does. */
 	private String menuId(String key) {
-		List<String> ids = db.column("SELECT id FROM menus WHERE key = ?", key);
-		return ids.get(0);
+		Reply reply = gateway.get("/admin/v1/menus", adminToken);
+		assertThat(reply.status()).as("GET /menus").isEqualTo(200);
+		String id = findMenuId(reply.json().path("data"), key);
+		assertThat(id).as("menu " + key + " in GET /menus").isNotNull();
+		return id;
+	}
+
+	// GET /menus is a tree: NAVs at the top, their DETAILs in children
+	private String findMenuId(JsonNode menus, String key) {
+		for (JsonNode menu : menus) {
+			if (key.equals(menu.path("key").asText())) {
+				return menu.path("id").asText();
+			}
+			String inChildren = findMenuId(menu.path("children"), key);
+			if (inChildren != null) {
+				return inChildren;
+			}
+		}
+		return null;
 	}
 }
