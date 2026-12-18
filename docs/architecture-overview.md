@@ -5,8 +5,9 @@
 The Admin Service is a standalone **Spring Boot 3.x** application that sits behind the gateway and
 manages who may see and call what in CCE. It is responsible for:
 
-1. **Owning** users, roles and API permissions in its own PostgreSQL database `admin_service`, and
-   menus with each role's menus in Keycloak (since S15; users and roles follow in S16–S17)
+1. **Owning** users and API permissions in its own PostgreSQL database `admin_service`, and menus,
+   roles, each role's menus and each user's roles in Keycloak (menus since S15, roles since S16;
+   users follow in S17)
 2. **Provisioning** user accounts in Keycloak (create, update, enable/disable, password reset) and
    assigning or removing realm roles on them
 3. **Triggering** the gateway's permission sync, so every role exists as a Keycloak realm role and
@@ -70,7 +71,7 @@ through gateway-service (PRD §9 "Network").
 | Principle | Application |
 |-----------|-------------|
 | **Spring Boot Standard** | Spring Web MVC (blocking; low-traffic CRUD), Spring Data JPA, Flyway, `@RestControllerAdvice`, OAuth2 Resource Server |
-| **One Name, Three Systems** | `roles.name` = Keycloak realm role name = `api_permissions.permission_name`, so a role name never changes (D9, D11) |
+| **One Name, Two Systems** | The role's name (its Keycloak realm role name since S16) = `api_permissions.permission_name`, so a role name never changes (D9, D11) |
 | **Gateway Owns `api_permissions`' Shape** | Created only `IF NOT EXISTS`, never altered; `id` is `BIGSERIAL` (D1, D2). Rows whose `permission_name` is not one of our roles are never read, changed or deleted (D11) |
 | **Every Role Keeps ≥ 1 Permission Row** | Each role always has a `GET` row that opens `/admin/v1/me/menus` (new roles get `GET /admin/v1/me/**`, which also opens `/me`), so its realm role exists in Keycloak from creation and its users can load their header and sidebar (D4, D6) |
 | **No Cross-System Transaction** | Keycloak calls run inside the open DB transaction, so a Keycloak failure rolls the DB back. Half-done states → 502 + ERROR log + `*_FAILED` audit row in its own transaction. Only create user is undone; nothing is retried (D3, D8) |
@@ -123,14 +124,16 @@ Giving a role the Compliance menu does not give it the compliance APIs, and the 
 
 | Responsibility | Owner |
 |----------------|-------|
-| Create / delete realm role definitions | gateway-service, via `POST /api/permissions/sync-to-keycloak`, from `api_permissions` |
+| Create / delete this service's realm roles (marked `cceAdmin=true`) | cce-admin-service, since S16 |
+| Update a realm role's `description` from its rules; delete realm roles with no rows | gateway-service, via `POST /api/permissions/sync-to-keycloak`, from `api_permissions` |
 | Create / update the Keycloak user account | cce-admin-service |
 | Assign / remove realm roles on a user | cce-admin-service |
 | Enable / disable, password-reset email | cce-admin-service |
 
-After every sync, Keycloak's realm roles = the distinct `permission_name`s that have at least one
-row, plus Keycloak's built-ins. A realm role with no rows is deleted, which is why every role keeps
-at least one row (D4).
+After every sync, every distinct `permission_name` with at least one row has a realm role, and a
+realm role with no rows is deleted, which is why every role keeps at least one row (D4). Since S16
+the service creates its own realm roles before the sync, so a role exists in Keycloak even while the
+gateway is down; the gateway's sync then fills in its `description`.
 
 ### 5.4 Runtime shape
 
@@ -216,13 +219,13 @@ org/openphc/cce/admin/
 │   └── UserRole.java, UserRoleId.java             #   Two-column key (user_id, role_id) via @IdClass (S6)
 │
 ├── repository/                                    # Spring Data JPA
-│   ├── UserRepository.java                        #   findByKeycloakId, moveLastLoginForward (S3); existsByUsername, addRole (S2a)
+│   ├── UserRepository.java                        #   findByKeycloakId, moveLastLoginForward (S3); existsByUsername (S2a); addRole removed in S16
 │   ├── AuditLogRepository.java                    #   bare Repository: save, findById, findAll, count; no update/delete (S4)
 │   ├── MenuRepository.java                        #   Unused since S15 (menus in Keycloak); goes with the table in S19
 │   ├── RoleMenuRepository.java                    #   Since S15 only findByRoleId: a role delete clears rows left from before (S15); goes in S19
-│   ├── RoleRepository.java                        #   existsByName (S6); findLockedById: row lock, FOR NO KEY UPDATE (S7)
+│   ├── RoleRepository.java                        #   Unused since S16 (roles in Keycloak); goes with the table in S19
 │   ├── ApiPermissionRepository.java               #   existsByPermissionName, findByPermissionNameOrderById (S6)
-│   └── UserRoleRepository.java                    #   existsByRoleId (S6)
+│   └── UserRoleRepository.java                    #   Unused since S16 (user → roles in Keycloak); goes with the table in S19
 │
 ├── client/                                        # Everything that leaves the service
 │   ├── KeycloakClient.java                        #   Interface: findUserByUsername, hasRealmRole (S2a); createUser, assignRealmRoles, deleteUser (S8);
@@ -240,11 +243,12 @@ org/openphc/cce/admin/
 │   ├── HttpGatewaySyncClient.java                 #   RestClient on Java's HttpClient, no auth header, 10s connect / answer, never resent (S6a)
 │   └── GatewaySyncException.java                  #   Reason text; callers add their opening; uncaught → 502 KEYCLOAK_SYNC_FAILED (S6a)
 │
-├── bootstrap/                                     # First admin (D5), default menus (S15)
+├── bootstrap/                                     # First admin (D5), default menus (S15), SUPER_ADMIN mark (S16)
 │   ├── BootstrapAdminRunner.java                  #   ApplicationRunner: lowercased username, Keycloak lookup, ERROR + keep running on any failure (S2a)
-│   ├── BootstrapAdminService.java                 #   One @Transactional insert: users + user_roles + audit (S2a)
+│   ├── BootstrapAdminService.java                 #   One @Transactional insert: users + audit (S2a); no user_roles row since S16
 │   ├── DefaultMenus.java                          #   The 12 default menus as a Java list (S15)
-│   └── MenuSeedRunner.java                        #   ApplicationRunner: creates missing menu:<key> client roles, never edits; off by cce.keycloak.seed-menus (S15)
+│   ├── MenuSeedRunner.java                        #   ApplicationRunner: creates missing menu:<key> client roles, never edits; off by cce.keycloak.seed-keycloak (S15)
+│   └── SuperAdminRoleRunner.java                  #   ApplicationRunner: marks SUPER_ADMIN (cceAdmin, isSystem, display name) once; same switch (S16)
 │
 ├── audit/
 │   ├── AuditAction.java                           #   Enum of action names (S4; each later sub-task adds its own)
@@ -264,17 +268,19 @@ org/openphc/cce/admin/
 ├── service/                                       # The rules: order, diffs, guards, transactions
 │   ├── MenuService.java                           #   (S5); on Keycloak client roles since S15
 │   ├── MenuCatalog.java                           #   Reads every menu from Keycloak, in sidebar order (S15)
-│   ├── RoleService.java                           #   create / delete: TransactionTemplate, commit, then gateway sync (S6)
-│   ├── RoleMenuService.java                       #   Locks the role, checks, saves only the difference, warnings (S7); as composites of the realm role (S15)
+│   ├── RoleCatalog.java                           #   This service's roles from Keycloak: all, findById, findByName, heldBy(user) (S16)
+│   ├── RoleLock.java                              #   pg_advisory_xact_lock on a role id for the caller's transaction (S16)
+│   ├── RoleService.java                           #   create / delete: TransactionTemplate, commit, then gateway sync (S6); realm role created / deleted by the service (S16)
+│   ├── RoleMenuService.java                       #   Locks the role, checks, saves only the difference, warnings (S7); as composites of the realm role (S15); role by Keycloak id, advisory lock (S16)
 │   ├── UserCreateService.java                     #   Checks, Keycloak create + assign, short TransactionTemplate save; undo once on failure (S8)
-│   ├── UserQueryService.java                      #   List built from optional conditions (JPQL), LIKE escaped, a page's roles in one query (S9)
+│   ├── UserQueryService.java                      #   List built from optional conditions (JPQL), LIKE escaped (S9); roles from Keycloak, one call per role (S16)
 │   ├── UserUpdateService.java                     #   TransactionTemplate: row + flush → Keycloak if needed → audit; half done → USER_UPDATE_FAILED (S9)
 │   ├── UserStatusService.java                     #   Row lock, own/same checks, setEnabled only on open/close, half done → USER_STATUS_UPDATE_FAILED (S10)
-│   ├── UserRolesService.java                      #   Row lock, diff, assign then remove, half done → USER_ROLES_UPDATE_FAILED with the step (S10)
+│   ├── UserRolesService.java                      #   Row lock, diff, assign then remove, half done → USER_ROLES_UPDATE_FAILED with the step (S10); Keycloak only (S16)
 │   ├── PasswordResetService.java                  #   ACTIVE only, Keycloak execute-actions email, audit (S10)
-│   ├── RoleFinder.java                            #   Roles by id, each once, unknown ids named (S8 create, S10 roles)
-│   ├── RolePermissionService.java                 #   Locks the role, checks, replaces the rows + audit, commit, then gateway sync; /sync (S11)
-│   └── MeService.java                             #   (S12); menus from Keycloak since S15
+│   ├── RoleFinder.java                            #   Roles by id, each once, unknown ids named (S8 create, S10 roles); from RoleCatalog (S16)
+│   ├── RolePermissionService.java                 #   Locks the role, checks, replaces the rows + audit, commit, then gateway sync; /sync (S11); advisory lock (S16)
+│   └── MeService.java                             #   (S12); menus from Keycloak since S15, the caller's roles since S16
 │
 └── dto/                                           # Request / response DTOs, and what audit rows store
     ├── MenuRequest, MenuResponse                  #   (S5)
@@ -369,8 +375,8 @@ src/test/
 | Keycloak inside the open DB transaction: a Keycloak failure rolls the DB back | Update profile (S9), status, roles, reset password (S10) |
 | Create user is the exception: Keycloak create → assign roles → DB transaction; a later failure deletes the new Keycloak account once | S8, D8 |
 | Gateway sync only after the DB commit; a sync failure keeps the DB change | S6, S11, D3 |
-| A role's realm role exists before any user gets it: role create already syncs | D4 |
-| `/me` and `/me/menus` take the caller's roles from `user_roles`, not from the token | S12 |
+| A role's realm role exists before any user gets it: role create makes it (S16; before, the sync did) | D4 |
+| `/me` and `/me/menus` take the caller's roles from their Keycloak role mappings (only ours), not from the token | S12, S16 |
 
 ## 8. External Interfaces
 
@@ -436,7 +442,7 @@ Every body is `{error:{code,message}}`; Spring's default error body never reache
 | Unknown URL · wrong method · body not JSON | Reject | 404 `NOT_FOUND` · 405 `METHOD_NOT_ALLOWED` · 415 `UNSUPPORTED_MEDIA_TYPE` |
 | Any other client error Spring raises with its own 4xx (e.g. 406) | Reject; no ERROR log | that 4xx, `VALIDATION_ERROR` |
 | Unique conflict | Reject | 409 `DUPLICATE_ROLE_NAME` / `DUPLICATE_MENU_KEY` / `EMAIL_IN_USE` / `USERNAME_IN_USE` |
-| Delete a role still held by any user | Reject | 409 `ROLE_IN_USE` |
+| Delete a role still held by any Keycloak user | Reject | 409 `ROLE_IN_USE` |
 | Change or delete a system role | Reject | 409 `SYSTEM_ROLE_IMMUTABLE` |
 | Gateway sync fails after the DB commit (anything but 200 + `success:true`) | DB change stays; WARN log with the gateway's reply; caller retries with `POST /roles/{id}/sync` (after a delete: next sync of any role) | 502 `KEYCLOAK_SYNC_FAILED` |
 | First Keycloak call fails (update profile, status, roles, reset password) | DB rolled back, nothing changed, no audit | 502 `KEYCLOAK_SYNC_FAILED` |
@@ -532,7 +538,7 @@ From PRD §9.
 | Requirement | Target |
 |-------------|--------|
 | **Consistency** | Keycloak calls can partly fail. Operations run in the order in [Flow Diagrams](flow-diagrams.md); partial state is returned as 502 and recorded for reconciliation, not retried |
-| **Ordering** | A role's realm role exists in Keycloak (gateway sync) before it is assigned to any user |
+| **Ordering** | A role's realm role exists in Keycloak (created by the service, S16) before it is assigned to any user |
 | **Auditability** | Every change can be rebuilt from `audit_log`; treated as a correctness requirement |
 | **Security** | Defense in depth (JWT checked again); least-privilege Keycloak service account; no secrets committed |
 | **Network** | In every non-local environment, reached only through gateway-service; not internet-facing |

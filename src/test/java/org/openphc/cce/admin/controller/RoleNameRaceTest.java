@@ -3,6 +3,7 @@ package org.openphc.cce.admin.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -14,6 +15,7 @@ import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -25,8 +27,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
-import org.openphc.cce.admin.repository.RoleRepository;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.client.KeycloakClient;
+import org.openphc.cce.admin.client.KeycloakRole;
+import org.openphc.cce.admin.support.KeycloakRoles;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -60,8 +65,8 @@ class RoleNameRaceTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
 		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
@@ -74,9 +79,9 @@ class RoleNameRaceTest {
 	@LocalServerPort
 	private int port;
 
-	// The real repository, so a test can make the name check miss
+	// The real client, so a test can make the name checks miss
 	@MockitoSpyBean
-	private RoleRepository roleRepository;
+	private KeycloakClient keycloakClient;
 
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
@@ -96,22 +101,28 @@ class RoleNameRaceTest {
 	void removeTestRows() {
 		jdbc.update("DELETE FROM audit_log");
 		jdbc.update("DELETE FROM api_permissions WHERE permission_name = 'FACILITY_ADMIN'");
-		jdbc.update("DELETE FROM roles WHERE name = 'FACILITY_ADMIN'");
+		Optional<KeycloakRole> role = keycloakClient.findRealmRoleByName("FACILITY_ADMIN");
+		if (role.isPresent()) {
+			keycloakClient.deleteRealmRole(role.get().id());
+		}
 		jdbc.update("DELETE FROM users");
 	}
 
 	@Test
 	void constraintAloneGives409() throws Exception {
-		// A role with no permission rows, so only the name check could stop the create; make it miss
-		jdbc.update("INSERT INTO roles (name, display_name) VALUES ('FACILITY_ADMIN', 'Facility admin')");
-		doReturn(false).when(roleRepository).existsByName("FACILITY_ADMIN");
+		// A role with no permission rows, so only the name checks could stop the create; make them miss, as they
+		// do for the slower of two racing requests. Keycloak's own refusal must stop it.
+		UUID existing = KeycloakRoles.create(keycloakClient, "FACILITY_ADMIN", "Facility admin", null);
+		doReturn(Optional.empty()).when(keycloakClient).findRealmRoleByName("FACILITY_ADMIN");
 
 		HttpResponse<String> response = postRole();
+		// Back to the real client for the checks below
+		reset(keycloakClient);
 
 		assertThat(response.statusCode()).isEqualTo(409);
 		assertThat(response.body()).isEqualTo("{\"error\":{\"code\":\"DUPLICATE_ROLE_NAME\","
 				+ "\"message\":\"A role named 'FACILITY_ADMIN' already exists.\"}}");
-		assertThat(count("SELECT count(*) FROM roles WHERE name = 'FACILITY_ADMIN'")).isEqualTo(1);
+		assertThat(KeycloakRoles.id(keycloakClient, "FACILITY_ADMIN")).isEqualTo(existing);
 		assertThat(count("SELECT count(*) FROM api_permissions WHERE permission_name = 'FACILITY_ADMIN'")).isZero();
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 		verifyNoInteractions(gatewaySyncClient);
@@ -144,7 +155,7 @@ class RoleNameRaceTest {
 			expected.add(409);
 		}
 		assertThat(statuses).isEqualTo(expected);
-		assertThat(count("SELECT count(*) FROM roles WHERE name = 'FACILITY_ADMIN'")).isEqualTo(1);
+		assertThat(keycloakClient.findRealmRoleByName("FACILITY_ADMIN")).isPresent();
 		assertThat(count("SELECT count(*) FROM api_permissions WHERE permission_name = 'FACILITY_ADMIN'")).isEqualTo(1);
 		assertThat(count("SELECT count(*) FROM audit_log WHERE action = 'ROLE_CREATED'")).isEqualTo(1);
 		verify(gatewaySyncClient, times(1)).sync(any(UUID.class));

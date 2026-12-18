@@ -19,11 +19,11 @@ import org.springframework.stereotype.Component;
  * On every start, creates the default menus that Keycloak doesn't have yet, as roles of this service's client
  * named "menu:<key>". A menu that is already there is never changed, so a restart doesn't undo an admin's edit.
  * Never stops the service: if Keycloak can't be reached the failure is logged and the next start tries again.
- * On unless cce.keycloak.seed-menus is false; the Spring tests turn it off, because they replace Keycloak with a
+ * On unless cce.keycloak.seed-keycloak is false; the Spring tests turn it off, because they replace Keycloak with a
  * mock that must see only the calls of the test itself.
  */
 @Component
-@ConditionalOnProperty(name = "cce.keycloak.seed-menus", havingValue = "true", matchIfMissing = true)
+@ConditionalOnProperty(name = "cce.keycloak.seed-keycloak", havingValue = "true", matchIfMissing = true)
 public class MenuSeedRunner implements ApplicationRunner {
 
 	/** Client roles that are menus have this in front of the menu's key. */

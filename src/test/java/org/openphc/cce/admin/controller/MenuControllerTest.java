@@ -29,6 +29,7 @@ import org.openphc.cce.admin.bootstrap.MenuSeedRunner;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.KeycloakRoles;
 import org.openphc.cce.admin.support.KeycloakMenus;
 import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -97,10 +98,9 @@ class MenuControllerTest {
 		jdbc.update("DELETE FROM role_menus");
 		jdbc.update("DELETE FROM user_roles");
 		jdbc.update("DELETE FROM users");
-		// SUPER_ADMIN comes from the seed and stays
-		jdbc.update("DELETE FROM roles WHERE is_system = false");
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
+		KeycloakRoles.resetToSuperAdminOnly(keycloakClient);
 		KeycloakMenus.resetToDefaults(keycloakClient);
 	}
 
@@ -629,11 +629,9 @@ class MenuControllerTest {
 				.header("Authorization", "Bearer " + tokens.forUser("kc-admin")));
 	}
 
-	/** A role in our table and its realm role in Keycloak, with the same name, as gateway sync leaves them. */
+	/** A role of this service in Keycloak, as POST /roles leaves it. */
 	private UUID insertRole(String name) {
-		keycloakClient.createRealmRole(name, Map.of());
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name, is_system) VALUES (?, ?, false) RETURNING id",
-				UUID.class, name, name);
+		return KeycloakRoles.create(keycloakClient, name, name, null);
 	}
 
 	/** Keycloak keeps realm roles between tests, so each test's roles get names of their own. */

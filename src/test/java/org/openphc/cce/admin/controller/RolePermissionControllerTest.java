@@ -31,6 +31,8 @@ import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.GatewaySyncException;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.KeycloakRoles;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -43,7 +45,6 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
-import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -51,16 +52,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import jakarta.persistence.EntityManager;
-
 /**
  * /admin/v1/roles/{id}/permissions called the way a client calls it: a signed token, an ACTIVE local user,
- * the real seed. Each test runs in a transaction that is rolled back, so tests never see each other's rows.
+ * roles in a real Keycloak. Keycloak can't roll back, so each test starts by emptying the tables it reads and
+ * leaving only SUPER_ADMIN among this service's roles.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
-@Transactional
 class RolePermissionControllerTest {
 
 	@Container
@@ -73,8 +72,8 @@ class RolePermissionControllerTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
 		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
@@ -93,20 +92,24 @@ class RolePermissionControllerTest {
 	@Autowired
 	private ObjectMapper objectMapper;
 
-	@Autowired
-	private EntityManager entityManager;
 
-	// No gateway or Keycloak in tests
+	// No gateway in tests
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
 
-	@MockitoBean
+	@Autowired
 	private KeycloakClient keycloakClient;
 
 	@BeforeEach
-	void insertAdmin() {
+	void startClean() {
+		jdbc.update("DELETE FROM audit_log");
+		jdbc.update("DELETE FROM user_roles");
+		jdbc.update("DELETE FROM users");
+		// The SUPER_ADMIN rows come from the seed and stay
+		jdbc.update("DELETE FROM api_permissions WHERE permission_name <> 'SUPER_ADMIN'");
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
+		KeycloakRoles.resetToSuperAdminOnly(keycloakClient);
 	}
 
 	// ---- GET /roles/{id}/permissions ----
@@ -139,7 +142,7 @@ class RolePermissionControllerTest {
 
 	@Test
 	void superAdminShowsItsSeedRows() throws Exception {
-		UUID superAdminId = jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
+		UUID superAdminId = superAdminId();
 
 		getPermissions(superAdminId.toString())
 				.andExpect(status().isOk())
@@ -187,7 +190,6 @@ class RolePermissionControllerTest {
 				+ " \"resourceCategory\": \"Users\"},"
 				+ "{\"httpMethod\": \"POST\", \"uriPattern\": \"/admin/v1/roles\"}]}")
 				.andExpect(status().isOk());
-		sendPendingWrites();
 
 		List<Long> ids = rowIds("NURSE");
 		assertThat(ids).hasSize(3);
@@ -230,7 +232,6 @@ class RolePermissionControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data[*].uriPattern").value(
 						contains("/admin/v1/users", "/admin/v1/me/menus", "/admin/v1/x")));
-		sendPendingWrites();
 
 		List<Long> ids = rowIds("NURSE");
 		getPermissions(id.toString())
@@ -261,7 +262,6 @@ class RolePermissionControllerTest {
 				+ "{\"permissionName\": \"OTHER\", \"httpMethod\": \"GET\", \"uriPattern\": \"/admin/v1/me/menus\"},"
 				+ "{\"permissionName\": \"OTHER\", \"httpMethod\": \"GET\", \"uriPattern\": \"/admin/v1/users\"}]}")
 				.andExpect(status().isOk());
-		sendPendingWrites();
 
 		assertThat(rowIds("NURSE")).hasSize(2);
 		assertThat(rowIds("OTHER")).isEmpty();
@@ -279,7 +279,6 @@ class RolePermissionControllerTest {
 
 		putPermissions(id.toString(), body("GET /admin/v1/users", "GET /admin/v1/me/menus"))
 				.andExpect(status().isOk());
-		sendPendingWrites();
 
 		Map<String, Object> collector = jdbc.queryForMap("SELECT id, created_at, updated_at FROM api_permissions"
 				+ " WHERE permission_name = 'COLLECTOR_EVENTS_WRITE'");
@@ -296,7 +295,6 @@ class RolePermissionControllerTest {
 
 		putPermissions(id.toString(), body("GET /admin/v1/me/*")).andExpect(status().isOk());
 		putPermissions(id.toString(), body("GET /admin/v1/**")).andExpect(status().isOk());
-		sendPendingWrites();
 
 		getPermissions(id.toString()).andExpect(jsonPath("$.data[*].uriPattern").value(contains("/admin/v1/**")));
 	}
@@ -332,7 +330,6 @@ class RolePermissionControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(content().json(objectMapper.writeValueAsString(Map.of("data", current)),
 						JsonCompareMode.STRICT));
-		sendPendingWrites();
 
 		assertThat(rowIds("NURSE")).containsExactly(sidebarRow, usersRow);
 		assertThat(jdbc.queryForList("SELECT created_at FROM api_permissions WHERE permission_name = 'NURSE'",
@@ -352,7 +349,6 @@ class RolePermissionControllerTest {
 				+ "{\"httpMethod\": \"GET\", \"uriPattern\": \"/admin/v1/users\", \"description\": \"View users\"}]}")
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data[1].description").value("View users"));
-		sendPendingWrites();
 
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.ROLE_PERMISSIONS_UPDATED, id.toString());
 		verify(gatewaySyncClient, times(1)).sync(id);
@@ -431,7 +427,6 @@ class RolePermissionControllerTest {
 		syncRole(id.toString())
 				.andExpect(status().isNoContent())
 				.andExpect(content().string(""));
-		sendPendingWrites();
 
 		verify(gatewaySyncClient, times(1)).sync(id);
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
@@ -471,7 +466,6 @@ class RolePermissionControllerTest {
 					.andExpect(content().json(errorJson("KEYCLOAK_SYNC_FAILED", "Sync failed. " + reason
 							+ " Retry with POST /admin/v1/roles/" + id + "/sync."), JsonCompareMode.STRICT));
 		}
-		sendPendingWrites();
 
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
 	}
@@ -501,7 +495,6 @@ class RolePermissionControllerTest {
 		putPermissions(roleId, body)
 				.andExpect(status().is(status))
 				.andExpect(content().json(errorJson(code, message), JsonCompareMode.STRICT));
-		sendPendingWrites();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
 		verifyNoInteractions(gatewaySyncClient);
 	}
@@ -526,11 +519,7 @@ class RolePermissionControllerTest {
 	}
 
 	private UUID superAdminId() {
-		return jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
-	}
-
-	private void sendPendingWrites() {
-		entityManager.flush();
+		return KeycloakRoles.id(keycloakClient, "SUPER_ADMIN");
 	}
 
 	/** Inserts one row with the given times and returns its id. */
@@ -542,8 +531,7 @@ class RolePermissionControllerTest {
 	}
 
 	private UUID insertRole(String name) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id",
-				UUID.class, name, name);
+		return KeycloakRoles.create(keycloakClient, name, name, null);
 	}
 
 	/** Inserts one row and returns its id. */

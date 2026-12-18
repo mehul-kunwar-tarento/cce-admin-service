@@ -4,8 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -23,6 +21,7 @@ import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -107,7 +106,7 @@ class PasswordResetControllerTest {
 				.andExpect(content().string(""));
 
 		verify(keycloakClient).sendUpdatePasswordEmail("kc-alice");
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.USER_PASSWORD_RESET, alice.toString());
 		String after = jdbc.queryForObject("SELECT after::text FROM audit_log WHERE action = 'USER_PASSWORD_RESET'",
@@ -161,7 +160,7 @@ class PasswordResetControllerTest {
 						+ " send execute actions email: Invalid sender address 'null'."));
 
 		verify(keycloakClient).sendUpdatePasswordEmail("kc-alice");
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
 		assertThat(output).contains("WARN").contains("Password reset email for user alice not sent: ");
@@ -174,7 +173,7 @@ class PasswordResetControllerTest {
 				.andExpect(jsonPath("$.error.code").value(code))
 				.andExpect(jsonPath("$.error.message").value(message));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class)).isZero();
 	}

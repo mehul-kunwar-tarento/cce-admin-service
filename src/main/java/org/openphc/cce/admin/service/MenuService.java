@@ -1,11 +1,11 @@
 package org.openphc.cce.admin.service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 
 import org.openphc.cce.admin.audit.AuditAction;
@@ -19,12 +19,10 @@ import org.openphc.cce.admin.dto.DeletedMenu;
 import org.openphc.cce.admin.dto.MenuRequest;
 import org.openphc.cce.admin.dto.MenuResponse;
 import org.openphc.cce.admin.dto.MenuSnapshot;
+import org.openphc.cce.admin.dto.RoleResponse;
 import org.openphc.cce.admin.entity.MenuType;
-import org.openphc.cce.admin.entity.Role;
 import org.openphc.cce.admin.error.ApiException;
 import org.openphc.cce.admin.error.ErrorCode;
-import org.openphc.cce.admin.repository.RoleRepository;
-import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -36,14 +34,14 @@ public class MenuService {
 
 	private final KeycloakClient keycloakClient;
 	private final MenuCatalog menuCatalog;
-	private final RoleRepository roleRepository;
+	private final RoleCatalog roleCatalog;
 	private final AuditWriter auditWriter;
 
-	public MenuService(KeycloakClient keycloakClient, MenuCatalog menuCatalog, RoleRepository roleRepository,
+	public MenuService(KeycloakClient keycloakClient, MenuCatalog menuCatalog, RoleCatalog roleCatalog,
 			AuditWriter auditWriter) {
 		this.keycloakClient = keycloakClient;
 		this.menuCatalog = menuCatalog;
-		this.roleRepository = roleRepository;
+		this.roleCatalog = roleCatalog;
 		this.auditWriter = auditWriter;
 	}
 
@@ -213,23 +211,21 @@ public class MenuService {
 		return parent.key();
 	}
 
-	/**
-	 * Ids of the roles whose realm role contains this menu, for the audit row. Roles are still kept in our
-	 * database, and each one's realm role in Keycloak has the same name.
-	 */
+	/** Ids of the roles whose realm role contains this menu, sorted as text, for the audit row. */
 	private List<UUID> rolesWithMenu(UUID menuId) {
-		List<UUID> roleIds = new ArrayList<>();
-		for (Role role : roleRepository.findAll(Sort.by("id"))) {
-			Optional<KeycloakRole> realmRole = keycloakClient.findRealmRoleByName(role.getName());
-			// A role whose realm role isn't in Keycloak yet (sync not done) can't contain the menu
-			if (realmRole.isPresent()) {
-				List<String> menuIds = keycloakClient.listCompositeClientRoleIds(realmRole.get().id());
-				if (menuIds.contains(menuId.toString())) {
-					roleIds.add(role.getId());
-				}
+		List<String> roleIds = new ArrayList<>();
+		for (RoleResponse role : roleCatalog.all()) {
+			List<String> menuIds = keycloakClient.listCompositeClientRoleIds(role.id().toString());
+			if (menuIds.contains(menuId.toString())) {
+				roleIds.add(role.id().toString());
 			}
 		}
-		return roleIds;
+		Collections.sort(roleIds);
+		List<UUID> sorted = new ArrayList<>();
+		for (String id : roleIds) {
+			sorted.add(UUID.fromString(id));
+		}
+		return sorted;
 	}
 
 	private boolean hasChildren(List<MenuSnapshot> menus, UUID id) {

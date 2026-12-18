@@ -12,16 +12,13 @@ import org.openphc.cce.admin.audit.AuditAction;
 import org.openphc.cce.admin.audit.AuditWriter;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakException;
+import org.openphc.cce.admin.dto.RoleResponse;
 import org.openphc.cce.admin.dto.RolesSnapshot;
 import org.openphc.cce.admin.dto.UserResponse;
-import org.openphc.cce.admin.entity.Role;
 import org.openphc.cce.admin.entity.User;
-import org.openphc.cce.admin.entity.UserRole;
 import org.openphc.cce.admin.error.ApiException;
 import org.openphc.cce.admin.error.ErrorCode;
-import org.openphc.cce.admin.repository.RoleRepository;
 import org.openphc.cce.admin.repository.UserRepository;
-import org.openphc.cce.admin.repository.UserRoleRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -30,7 +27,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Replaces a user's whole set of roles. Only the difference is written, here and in Keycloak: roles added are
+ * Replaces a user's whole set of roles. Only the difference is written to Keycloak: roles added are
  * given first, then roles taken away are removed, so a half-done change leaves too many roles, never too few.
  */
 @Service
@@ -41,21 +38,18 @@ public class UserRolesService {
 	private static final String ENTITY_TYPE = "USER";
 
 	private final UserRepository userRepository;
-	private final UserRoleRepository userRoleRepository;
-	private final RoleRepository roleRepository;
+	private final RoleCatalog roleCatalog;
 	private final RoleFinder roleFinder;
 	private final AuditWriter auditWriter;
 	private final KeycloakClient keycloakClient;
 	private final UserQueryService userQueryService;
 	private final TransactionTemplate newTransaction;
 
-	public UserRolesService(UserRepository userRepository, UserRoleRepository userRoleRepository,
-			RoleRepository roleRepository, RoleFinder roleFinder, AuditWriter auditWriter,
-			KeycloakClient keycloakClient, UserQueryService userQueryService,
+	public UserRolesService(UserRepository userRepository, RoleCatalog roleCatalog, RoleFinder roleFinder,
+			AuditWriter auditWriter, KeycloakClient keycloakClient, UserQueryService userQueryService,
 			PlatformTransactionManager transactionManager) {
 		this.userRepository = userRepository;
-		this.userRoleRepository = userRoleRepository;
-		this.roleRepository = roleRepository;
+		this.roleCatalog = roleCatalog;
 		this.roleFinder = roleFinder;
 		this.auditWriter = auditWriter;
 		this.keycloakClient = keycloakClient;
@@ -103,32 +97,16 @@ public class UserRolesService {
 					"You can't change your own roles. Ask another administrator.");
 		}
 
-		List<Role> wanted = roleFinder.findAll(roleIds, "Nothing was changed.");
-		List<UserRole> links = userRoleRepository.findByUserId(id);
-		List<UUID> currentIds = new ArrayList<>();
-		for (UserRole link : links) {
-			currentIds.add(link.getRoleId());
-		}
-		List<Role> current = roleRepository.findAllById(currentIds);
+		List<RoleResponse> wanted = roleFinder.findAll(roleIds, "Nothing was changed.");
+		// Keycloak holds which roles the user has; realm roles that are not ours are never touched
+		List<RoleResponse> current = roleCatalog.heldBy(user.getKeycloakId());
 
-		List<Role> toAdd = notIn(wanted, current);
-		List<Role> toRemove = notIn(current, wanted);
+		List<RoleResponse> toAdd = notIn(wanted, current);
+		List<RoleResponse> toRemove = notIn(current, wanted);
 		if (toAdd.isEmpty() && toRemove.isEmpty()) {
-			// Same set as now: nothing to save, nothing to tell Keycloak, nothing to audit
+			// Same set as now: nothing to tell Keycloak, nothing to audit
 			return;
 		}
-
-		Set<UUID> removedIds = idsOf(toRemove);
-		for (UserRole link : links) {
-			if (removedIds.contains(link.getRoleId())) {
-				userRoleRepository.delete(link);
-			}
-		}
-		for (Role role : toAdd) {
-			userRoleRepository.save(new UserRole(id, role.getId()));
-		}
-		// Write now rather than at commit, so a database error surfaces before Keycloak is asked
-		userRoleRepository.flush();
 
 		progress.keycloakId = user.getKeycloakId();
 		if (!toAdd.isEmpty()) {
@@ -139,8 +117,8 @@ public class UserRolesService {
 			callKeycloak(user, "remove realm roles", progress,
 					() -> keycloakClient.removeRealmRoles(user.getKeycloakId(), sortedNames(toRemove)));
 		}
-		// From here on only our own write can fail
-		progress.step = "save user";
+		// From here on only the audit row can fail
+		progress.step = "write audit row";
 
 		auditWriter.record(AuditAction.USER_ROLES_UPDATED, ENTITY_TYPE, id.toString(),
 				new RolesSnapshot(sortedNames(current)), new RolesSnapshot(sortedNames(wanted)));
@@ -167,29 +145,29 @@ public class UserRolesService {
 	}
 
 	/** The roles of the first list that are not in the second. */
-	private List<Role> notIn(List<Role> roles, List<Role> others) {
+	private List<RoleResponse> notIn(List<RoleResponse> roles, List<RoleResponse> others) {
 		Set<UUID> otherIds = idsOf(others);
-		List<Role> result = new ArrayList<>();
-		for (Role role : roles) {
-			if (!otherIds.contains(role.getId())) {
+		List<RoleResponse> result = new ArrayList<>();
+		for (RoleResponse role : roles) {
+			if (!otherIds.contains(role.id())) {
 				result.add(role);
 			}
 		}
 		return result;
 	}
 
-	private Set<UUID> idsOf(List<Role> roles) {
+	private Set<UUID> idsOf(List<RoleResponse> roles) {
 		Set<UUID> ids = new HashSet<>();
-		for (Role role : roles) {
-			ids.add(role.getId());
+		for (RoleResponse role : roles) {
+			ids.add(role.id());
 		}
 		return ids;
 	}
 
-	private List<String> sortedNames(List<Role> roles) {
+	private List<String> sortedNames(List<RoleResponse> roles) {
 		List<String> names = new ArrayList<>();
-		for (Role role : roles) {
-			names.add(role.getName());
+		for (RoleResponse role : roles) {
+			names.add(role.name());
 		}
 		Collections.sort(names);
 		return names;

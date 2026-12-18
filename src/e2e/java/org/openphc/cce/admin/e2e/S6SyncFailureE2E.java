@@ -61,7 +61,7 @@ class S6SyncFailureE2E {
 		assertThat(LocalGateway.isUp()).as("something on :8095").isFalse();
 	}
 
-	/** Creating a role needs a sync: saved, but 502, and Keycloak has no realm role for it yet. */
+	/** Creating a role needs a sync: the realm role and its default rule are saved, but 502. */
 	@Test
 	@Order(2)
 	void createRoleWhileGatewayIsDown() {
@@ -69,9 +69,15 @@ class S6SyncFailureE2E {
 
 		assertThat(reply.status()).as("POST /roles straight to the service").isEqualTo(502);
 		assertThat(reply.json().path("error").path("code").asText()).isEqualTo("KEYCLOAK_SYNC_FAILED");
-		assertThat(db.column("SELECT id FROM roles WHERE name = ?", role)).as("role saved").hasSize(1);
-		roleId = db.column("SELECT id FROM roles WHERE name = ?", role).get(0);
-		assertThat(keycloak.realmRoleExists(role)).as("realm role in Keycloak").isFalse();
+		// The service creates the realm role itself, before the sync
+		assertThat(keycloak.realmRoleExists(role)).as("realm role in Keycloak").isTrue();
+		assertThat(keycloak.isMarkedAsOurs(role)).as("marked cceAdmin=true").isTrue();
+		roleId = keycloak.realmRoleId(role);
+		assertThat(reply.json().path("error").path("message").asText()).as("502 message")
+				.startsWith("Role created. Gateway not reachable at http://localhost:8095.")
+				.endsWith("Retry with POST /admin/v1/roles/" + roleId + "/sync.");
+		assertThat(db.column("SELECT http_method || ' ' || uri_pattern FROM api_permissions WHERE permission_name = ?",
+				role)).as("default permission row").containsExactly("GET /admin/v1/me/**");
 	}
 
 	/** Saving permissions: 502 "Permissions saved. Gateway not reachable …", and the rows and audit row stay. */
@@ -103,13 +109,15 @@ class S6SyncFailureE2E {
 		Api.requireRealGateway();
 	}
 
-	/** The admin's Re-sync: 204, and now Keycloak has the realm role, so the role can be given to users. */
+	/** The admin's Re-sync: 204, and the gateway writes the role's rules into its realm role's description. */
 	@Test
 	@Order(5)
 	void reSyncByHand() {
 		Reply reply = Api.gateway().post("/admin/v1/roles/" + roleId + "/sync", adminToken, null);
 
 		assertThat(reply.status()).as("POST /roles/{id}/sync").isEqualTo(204);
-		assertThat(keycloak.realmRoleExists(role)).as("realm role in Keycloak").isTrue();
+		assertThat(keycloak.realmRoleDescription(role)).as("description written by the gateway sync")
+				.startsWith("Allows")
+				.contains("/admin/v1/users");
 	}
 }

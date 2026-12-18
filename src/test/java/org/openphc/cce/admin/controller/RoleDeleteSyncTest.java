@@ -3,8 +3,8 @@ package org.openphc.cce.admin.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -26,8 +26,10 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.GatewaySyncException;
 import org.openphc.cce.admin.client.KeycloakClient;
-import org.openphc.cce.admin.repository.UserRoleRepository;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.client.KeycloakException;
+import org.openphc.cce.admin.support.KeycloakRoles;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -64,8 +66,8 @@ class RoleDeleteSyncTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
 		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
@@ -87,13 +89,10 @@ class RoleDeleteSyncTest {
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
 
-	// No Keycloak in this test: with nothing stubbed the role has no realm role, so its delete has no menus to take out
-	@MockitoBean
+	// The real client, so a test can make Keycloak refuse the delete
+	@MockitoSpyBean
 	private KeycloakClient keycloakClient;
 
-	// The real repository, so a test can make the "anyone holds it?" check miss
-	@MockitoSpyBean
-	private UserRoleRepository userRoleRepository;
 
 	private UUID roleId;
 
@@ -101,8 +100,7 @@ class RoleDeleteSyncTest {
 	void insertAdminAndRole() {
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
-		roleId = jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES ('FACILITY_ADMIN', 'Facility admin')"
-				+ " RETURNING id", UUID.class);
+		roleId = KeycloakRoles.create(keycloakClient, "FACILITY_ADMIN", "Facility admin", null);
 		jdbc.update("INSERT INTO api_permissions (permission_name, http_method, uri_pattern)"
 				+ " VALUES ('FACILITY_ADMIN', 'GET', '/admin/v1/me/menus')");
 	}
@@ -112,7 +110,7 @@ class RoleDeleteSyncTest {
 		jdbc.update("DELETE FROM audit_log");
 		jdbc.update("DELETE FROM user_roles");
 		jdbc.update("DELETE FROM api_permissions WHERE permission_name = 'FACILITY_ADMIN'");
-		jdbc.update("DELETE FROM roles WHERE name = 'FACILITY_ADMIN'");
+		keycloakClient.deleteRealmRole(roleId.toString());
 		jdbc.update("DELETE FROM users");
 	}
 
@@ -138,30 +136,29 @@ class RoleDeleteSyncTest {
 		mockMvc.perform(deleteRole())
 				.andExpect(status().isBadGateway())
 				.andExpect(content().json("{\"error\":{\"code\":\"KEYCLOAK_SYNC_FAILED\",\"message\":\"Role deleted."
-						+ " Keycloak still has realm role FACILITY_ADMIN until the next successful sync of any role."
-						+ " No user in this service holds it.\"}}", JsonCompareMode.STRICT));
+						+ " Gateway sync failed: Gateway not reachable at http://127.0.0.1:2. The gateway keeps the rules of"
+						+ " FACILITY_ADMIN until the next successful sync of any role; no token carries the role any"
+						+ " more.\"}}", JsonCompareMode.STRICT));
 
-		assertThat(count("SELECT count(*) FROM roles WHERE name = 'FACILITY_ADMIN'")).isZero();
+		assertThat(keycloakClient.findRealmRoleByName("FACILITY_ADMIN")).isEmpty();
 		assertThat(committedRowsOf("FACILITY_ADMIN")).isZero();
 		assertThat(count("SELECT count(*) FROM audit_log WHERE action = 'ROLE_DELETED'")).isEqualTo(1);
 	}
 
 	@Test
-	void userAddedInBetweenIs409() throws Exception {
-		// Ravi holds the role, but the check runs as if he got it only after the check
-		UUID ravi = jdbc.queryForObject("INSERT INTO users (keycloak_id, username, email, status)"
-				+ " VALUES ('kc-ravi', 'ravi', 'ravi@x.com', 'ACTIVE') RETURNING id", UUID.class);
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", ravi, roleId);
-		doReturn(false).when(userRoleRepository).existsByRoleId(roleId);
+	void keycloakFailureOnDeleteIs502AndNothingChanged() throws Exception {
+		doThrow(new KeycloakException("Keycloak at x: could not delete realm role " + roleId + ": ", "Connection refused",
+				null)).when(keycloakClient).deleteRealmRole(roleId.toString());
 
 		mockMvc.perform(deleteRole())
-				.andExpect(status().isConflict())
-				.andExpect(content().json("{\"error\":{\"code\":\"ROLE_IN_USE\",\"message\":\"'FACILITY_ADMIN' is still"
-						+ " held by at least one user (active or not). Remove it from those users first."
-						+ " Nothing was deleted.\"}}", JsonCompareMode.STRICT));
+				.andExpect(status().isBadGateway())
+				.andExpect(content().json("{\"error\":{\"code\":\"KEYCLOAK_SYNC_FAILED\","
+						+ "\"message\":\"Keycloak error: Connection refused.\"}}", JsonCompareMode.STRICT));
+		reset(keycloakClient);
 
-		assertThat(count("SELECT count(*) FROM roles WHERE name = 'FACILITY_ADMIN'")).isEqualTo(1);
+		// The database part was rolled back: rows and role are still there, no audit row, no sync
 		assertThat(committedRowsOf("FACILITY_ADMIN")).isEqualTo(1);
+		assertThat(keycloakClient.findRealmRoleByName("FACILITY_ADMIN")).isPresent();
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 		verifyNoInteractions(gatewaySyncClient);
 	}

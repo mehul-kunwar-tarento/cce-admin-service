@@ -2,8 +2,6 @@ package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -22,6 +20,7 @@ import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -93,15 +92,15 @@ class UserStatusControllerTest {
 
 	private UUID admin;
 	private UUID alice;
-	private UUID nurse;
+	private FakeKeycloakRoles keycloak;
 
 	@BeforeEach
 	void insertUsers() {
 		admin = insertUser("admin", "ACTIVE");
 		alice = insertUser("alice", "ACTIVE");
-		nurse = jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES ('NURSE', 'Nurse') RETURNING id",
-				UUID.class);
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", alice, nurse);
+		keycloak = new FakeKeycloakRoles(keycloakClient);
+		keycloak.addRole("NURSE", "Nurse");
+		keycloak.give("kc-alice", "NURSE");
 	}
 
 	@Test
@@ -112,11 +111,10 @@ class UserStatusControllerTest {
 				.andExpect(jsonPath("$.data.roles[0].name").value("NURSE"));
 
 		verify(keycloakClient).setEnabled("kc-alice", false);
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(statusOf(alice)).isEqualTo("INACTIVE");
-		assertThat(jdbc.queryForObject("SELECT count(*) FROM user_roles WHERE user_id = ?", Integer.class, alice))
-				.isEqualTo(1);
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("NURSE");
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.USER_DEACTIVATED, alice.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT before::text AS before, after::text AS after"
 				+ " FROM audit_log WHERE action = 'USER_DEACTIVATED'");
@@ -139,7 +137,7 @@ class UserStatusControllerTest {
 	@Test
 	void activateOpensTheKeycloakAccountWithTheSameRoles() throws Exception {
 		UUID bob = insertUser("bob", "INACTIVE");
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", bob, nurse);
+		keycloak.give("kc-bob", "NURSE");
 
 		patchStatus(bob, "ACTIVE")
 				.andExpect(status().isOk())
@@ -169,7 +167,7 @@ class UserStatusControllerTest {
 		patchStatus(bob, "LOCKED").andExpect(status().isOk());
 
 		// The account is closed either way, so Keycloak is not asked
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(statusOf(bob)).isEqualTo("LOCKED");
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.USER_LOCKED, bob.toString());
@@ -181,7 +179,7 @@ class UserStatusControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.status").value("ACTIVE"));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(jdbc.queryForObject("SELECT updated_at FROM users WHERE id = ?", Timestamp.class, alice).toInstant())
 				.isEqualTo(OLD);
@@ -215,7 +213,7 @@ class UserStatusControllerTest {
 				.content("{}"))
 				.andExpect(status().isBadRequest())
 				.andExpect(jsonPath("$.error.message").value("Invalid request: status must not be null."));
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 	}
 
 	/** The given error, Keycloak never called, statuses as they were and no audit row. */
@@ -225,7 +223,7 @@ class UserStatusControllerTest {
 				.andExpect(jsonPath("$.error.code").value(code))
 				.andExpect(jsonPath("$.error.message").value(message));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(statusOf(admin)).isEqualTo("ACTIVE");
 		assertThat(statusOf(alice)).isEqualTo("ACTIVE");

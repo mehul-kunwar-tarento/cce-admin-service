@@ -12,15 +12,13 @@ import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.client.KeycloakRejectedException;
 import org.openphc.cce.admin.dto.CreateUserRequest;
 import org.openphc.cce.admin.dto.CreatedUserResponse;
+import org.openphc.cce.admin.dto.RoleResponse;
 import org.openphc.cce.admin.dto.UserSnapshot;
-import org.openphc.cce.admin.entity.Role;
 import org.openphc.cce.admin.entity.User;
-import org.openphc.cce.admin.entity.UserRole;
 import org.openphc.cce.admin.entity.UserStatus;
 import org.openphc.cce.admin.error.ApiException;
 import org.openphc.cce.admin.error.ErrorCode;
 import org.openphc.cce.admin.repository.UserRepository;
-import org.openphc.cce.admin.repository.UserRoleRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -41,17 +39,14 @@ public class UserCreateService {
 
 	private final RoleFinder roleFinder;
 	private final UserRepository userRepository;
-	private final UserRoleRepository userRoleRepository;
 	private final AuditWriter auditWriter;
 	private final KeycloakClient keycloakClient;
 	private final TransactionTemplate newTransaction;
 
-	public UserCreateService(RoleFinder roleFinder, UserRepository userRepository,
-			UserRoleRepository userRoleRepository, AuditWriter auditWriter, KeycloakClient keycloakClient,
-			PlatformTransactionManager transactionManager) {
+	public UserCreateService(RoleFinder roleFinder, UserRepository userRepository, AuditWriter auditWriter,
+			KeycloakClient keycloakClient, PlatformTransactionManager transactionManager) {
 		this.roleFinder = roleFinder;
 		this.userRepository = userRepository;
-		this.userRoleRepository = userRoleRepository;
 		this.auditWriter = auditWriter;
 		this.keycloakClient = keycloakClient;
 		// A short transaction of its own for the save, opened only after Keycloak has answered
@@ -59,7 +54,7 @@ public class UserCreateService {
 	}
 
 	public CreatedUserResponse create(CreateUserRequest request) {
-		List<Role> roles = roleFinder.findAll(request.roleIds(), "Nothing was created.");
+		List<RoleResponse> roles = roleFinder.findAll(request.roleIds(), "Nothing was created.");
 		if (userRepository.existsByEmailInAnyCase(request.email())) {
 			throw new ApiException(HttpStatus.CONFLICT, ErrorCode.EMAIL_IN_USE,
 					"Email " + request.email() + " is already used by another user.");
@@ -70,7 +65,7 @@ public class UserCreateService {
 		}
 
 		// One order everywhere: Keycloak, the audit row and the reply list the roles A to Z
-		roles.sort(Comparator.comparing(Role::getName));
+		roles.sort(Comparator.comparing(RoleResponse::name));
 		List<String> roleNames = names(roles);
 
 		// Keycloak first: its changes are final at once, so they are made before our transaction opens
@@ -86,7 +81,7 @@ public class UserCreateService {
 
 		User user;
 		try {
-			user = newTransaction.execute(status -> saveUser(request, keycloakId, roles, roleNames));
+			user = newTransaction.execute(status -> saveUser(request, keycloakId, roleNames));
 		} catch (RuntimeException e) {
 			throw undoCreate(request, keycloakId, "save user", e,
 					"User was not created. The Keycloak account was created but saving the user failed; it has been"
@@ -135,26 +130,21 @@ public class UserCreateService {
 		return new ApiException(HttpStatus.BAD_GATEWAY, ErrorCode.KEYCLOAK_SYNC_FAILED, message);
 	}
 
-	/** The user, a link per role and the audit row: all saved, or none. */
-	private User saveUser(CreateUserRequest request, String keycloakId, List<Role> roles, List<String> roleNames) {
+	/** The user and the audit row: both saved, or neither. The roles are already in Keycloak. */
+	private User saveUser(CreateUserRequest request, String keycloakId, List<String> roleNames) {
 		User user = new User(keycloakId, request.username(), request.email(), request.firstName(),
 				request.lastName(), UserStatus.ACTIVE, request.facilityScope());
 		userRepository.saveAndFlush(user);
-		for (Role role : roles) {
-			userRoleRepository.save(new UserRole(user.getId(), role.getId()));
-		}
-		// Insert now rather than at commit, so a database error surfaces inside this method
-		userRoleRepository.flush();
 
 		auditWriter.record(AuditAction.USER_CREATED, ENTITY_TYPE, user.getId().toString(), null,
 				UserSnapshot.of(user, roleNames));
 		return user;
 	}
 
-	private List<String> names(List<Role> roles) {
+	private List<String> names(List<RoleResponse> roles) {
 		List<String> names = new ArrayList<>();
-		for (Role role : roles) {
-			names.add(role.getName());
+		for (RoleResponse role : roles) {
+			names.add(role.name());
 		}
 		return names;
 	}

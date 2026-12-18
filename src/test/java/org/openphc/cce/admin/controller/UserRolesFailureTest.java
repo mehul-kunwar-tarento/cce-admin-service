@@ -7,7 +7,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -28,6 +27,7 @@ import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.repository.AuditLogRepository;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -94,6 +94,7 @@ class UserRolesFailureTest {
 	@MockitoSpyBean
 	private AuditLogRepository auditLogRepository;
 
+	private FakeKeycloakRoles keycloak;
 	private UUID admin;
 	private UUID alice;
 	private UUID nurse;
@@ -105,18 +106,17 @@ class UserRolesFailureTest {
 	void insertUsersAndRoles() {
 		admin = insertUser("admin", "ACTIVE");
 		alice = insertUser("alice", "ACTIVE");
-		nurse = insertRole("NURSE");
-		pharmacist = insertRole("PHARMACIST");
-		doctor = insertRole("DOCTOR");
-		giveRole(alice, nurse);
-		giveRole(alice, pharmacist);
+		keycloak = new FakeKeycloakRoles(keycloakClient);
+		nurse = keycloak.addRole("NURSE", "NURSE");
+		pharmacist = keycloak.addRole("PHARMACIST", "PHARMACIST");
+		doctor = keycloak.addRole("DOCTOR", "DOCTOR");
+		keycloak.give("kc-alice", "NURSE");
+		keycloak.give("kc-alice", "PHARMACIST");
 	}
 
 	@AfterEach
 	void removeRows() {
-		jdbc.update("DELETE FROM user_roles");
 		jdbc.update("DELETE FROM users");
-		jdbc.update("DELETE FROM roles WHERE name IN ('NURSE', 'PHARMACIST', 'DOCTOR')");
 		jdbc.update("DELETE FROM audit_log");
 	}
 
@@ -132,7 +132,7 @@ class UserRolesFailureTest {
 						.value("Roles not changed. Keycloak error: Connection refused. Nothing was changed."));
 
 		verify(keycloakClient).assignRealmRoles("kc-alice", List.of("DOCTOR"));
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		expectRolesUnchangedAndNoAudit();
 		assertThat(auditRows("USER_ROLES_UPDATE_FAILED")).isZero();
 		assertThat(output).contains("WARN").contains("Roles of user alice not changed: ");
@@ -152,8 +152,9 @@ class UserRolesFailureTest {
 		// DOCTOR was given and is not taken back
 		verify(keycloakClient).assignRealmRoles("kc-alice", List.of("DOCTOR"));
 		verify(keycloakClient).removeRealmRoles("kc-alice", List.of("NURSE"));
-		verifyNoMoreInteractions(keycloakClient);
-		expectRolesUnchangedAndNoAudit();
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("DOCTOR", "NURSE", "PHARMACIST");
+		assertThat(auditRows("USER_ROLES_UPDATED")).isZero();
 		Map<String, Object> failure = failureRow();
 		assertThat(failure).containsEntry("entity_id", alice.toString()).containsEntry("keycloak_id", "kc-alice")
 				.containsEntry("failed_step", "remove realm roles")
@@ -178,7 +179,7 @@ class UserRolesFailureTest {
 	}
 
 	@Test
-	void saveFailsAfterKeycloakChangedIsRecorded() throws Exception {
+	void auditRowFailsAfterKeycloakChangedIsRecorded() throws Exception {
 		doThrow(new IllegalStateException("database went away")).when(auditLogRepository)
 				.save(argThat(row -> row != null && row.getAction() == AuditAction.USER_ROLES_UPDATED));
 
@@ -187,8 +188,10 @@ class UserRolesFailureTest {
 				.andExpect(jsonPath("$.error.message").value("Role change only partly applied in Keycloak. Keycloak and"
 						+ " the user record now differ; an operator must fix it."));
 
-		expectRolesUnchangedAndNoAudit();
-		assertThat(failureRow()).containsEntry("failed_step", "save user")
+		// Keycloak took the whole change; only the audit row is missing
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("DOCTOR", "PHARMACIST");
+		assertThat(auditRows("USER_ROLES_UPDATED")).isZero();
+		assertThat(failureRow()).containsEntry("failed_step", "write audit row")
 				.containsEntry("error", "database went away");
 	}
 
@@ -197,7 +200,7 @@ class UserRolesFailureTest {
 	}
 
 	private void expectRolesUnchangedAndNoAudit() {
-		assertThat(roleNamesOf(alice)).containsExactly("NURSE", "PHARMACIST");
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("NURSE", "PHARMACIST");
 		assertThat(auditRows("USER_ROLES_UPDATED")).isZero();
 	}
 
@@ -226,20 +229,6 @@ class UserRolesFailureTest {
 		return jdbc.queryForObject("INSERT INTO users (keycloak_id, username, email, first_name, last_name, status)"
 				+ " VALUES (?, ?, ?, 'A', 'B', ?) RETURNING id", UUID.class, "kc-" + username, username,
 				username + "@example.org", status);
-	}
-
-	private UUID insertRole(String name) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id", UUID.class,
-				name, name);
-	}
-
-	private void giveRole(UUID userId, UUID roleId) {
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", userId, roleId);
-	}
-
-	private List<String> roleNamesOf(UUID userId) {
-		return jdbc.queryForList("SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
-				+ " WHERE ur.user_id = ? ORDER BY r.name", String.class, userId);
 	}
 
 	private int auditRows(String action) {

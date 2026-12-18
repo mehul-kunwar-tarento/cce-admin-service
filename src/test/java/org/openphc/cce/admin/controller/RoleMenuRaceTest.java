@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.KeycloakRoles;
 import org.openphc.cce.admin.support.KeycloakMenus;
 import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -86,16 +87,14 @@ class RoleMenuRaceTest {
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
 		// Keycloak keeps realm roles between tests, so the name gets a part of its own
 		roleName = "NURSE_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-		keycloakClient.createRealmRole(roleName, Map.of());
-		roleId = jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, 'Nurse') RETURNING id",
-				UUID.class, roleName);
+		roleId = KeycloakRoles.create(keycloakClient, roleName, "Nurse", null);
 		KeycloakMenus.resetToDefaults(keycloakClient);
 	}
 
 	@AfterEach
 	void removeTestRows() {
 		jdbc.update("DELETE FROM audit_log");
-		jdbc.update("DELETE FROM roles WHERE id = ?", roleId);
+		keycloakClient.deleteRealmRole(roleId.toString());
 		jdbc.update("DELETE FROM users");
 	}
 

@@ -119,6 +119,44 @@ public final class Keycloak {
 		return reply.statusCode() == 200;
 	}
 
+	/** The Keycloak id of a realm role, found by name; stops the scenario if there is none. */
+	public String realmRoleId(String roleName) {
+		return realmRole(roleName).path("id").asText();
+	}
+
+	/** Is this realm role one of the admin service's roles, marked cceAdmin=true? */
+	public boolean isMarkedAsOurs(String roleName) {
+		JsonNode mark = realmRole(roleName).path("attributes").path("cceAdmin");
+		return mark.size() == 1 && "true".equals(mark.get(0).asText());
+	}
+
+	/** The realm role's own description, which the gateway sync writes from the role's rules. */
+	public String realmRoleDescription(String roleName) {
+		return realmRole(roleName).path("description").asText(null);
+	}
+
+	/** The keys of the menus inside a realm role (its menu:<key> client role composites), A to Z. */
+	public List<String> menuKeysOf(String roleName) {
+		HttpResponse<String> reply = adminGet("/roles/" + encode(roleName) + "/composites");
+		List<String> keys = new ArrayList<>();
+		for (JsonNode composite : readJson(reply.body())) {
+			String name = composite.path("name").asText();
+			if (composite.path("clientRole").asBoolean() && name.startsWith("menu:")) {
+				keys.add(name.substring("menu:".length()));
+			}
+		}
+		keys.sort(null);
+		return keys;
+	}
+
+	private JsonNode realmRole(String roleName) {
+		HttpResponse<String> reply = adminGet("/roles/" + encode(roleName));
+		if (reply.statusCode() != 200) {
+			throw new IllegalStateException("No realm role " + roleName + " in Keycloak: " + reply.statusCode());
+		}
+		return readJson(reply.body());
+	}
+
 	/** The Keycloak id of a user, found by exact username. */
 	public String userId(String username) {
 		HttpResponse<String> reply = adminGet("/users?exact=true&username=" + encode(username));

@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer;
@@ -87,14 +86,10 @@ class S4ChangeUserRolesE2E {
 		assertThat(scenarioRolesInKeycloak()).as("realm roles in Keycloak after").containsExactly(roleB, roleC);
 	}
 
-	/** Our DB: user_roles is the new set, and one audit row shows before and after. */
+	/** Our DB: one audit row shows before and after; the role links are only in Keycloak (checked above). */
 	@Test
 	@Order(4)
-	void ourDatabaseHasTheNewSetAndOneAuditRow() {
-		assertThat(db.column("SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
-				+ " WHERE ur.user_id = ? ORDER BY r.name", UUID.fromString(userId)))
-				.as("user_roles").containsExactly(roleB, roleC);
-
+	void oneAuditRowShowsBeforeAndAfter() {
 		assertThat(db.count("SELECT count(*) FROM audit_log WHERE action = 'USER_ROLES_UPDATED' AND entity_id = ?",
 				userId)).as("USER_ROLES_UPDATED audit rows").isEqualTo(1);
 		assertThat(db.column("SELECT before ->> 'roles' FROM audit_log"

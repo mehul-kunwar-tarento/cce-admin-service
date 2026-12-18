@@ -3,11 +3,7 @@ package org.openphc.cce.admin.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.nullValue;
-import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -18,13 +14,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.ArrayList;
-import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.jupiter.api.AfterAll;
@@ -35,6 +29,11 @@ import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakRole;
+import org.openphc.cce.admin.dto.RoleResponse;
+import org.openphc.cce.admin.service.RoleCatalog;
+import org.openphc.cce.admin.support.KeycloakMenus;
+import org.openphc.cce.admin.support.KeycloakRoles;
+import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.openphc.cce.admin.security.TestTokens;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -48,7 +47,6 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.AntPathMatcher;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -56,16 +54,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import jakarta.persistence.EntityManager;
-
 /**
- * /admin/v1/roles called the way a client calls it: a signed token, an ACTIVE local user, the real
- * seed. Each test runs in a transaction that is rolled back, so tests never see each other's rows.
+ * /admin/v1/roles called the way a client calls it: a signed token, an ACTIVE local user, roles in a real
+ * Keycloak. Keycloak can't roll back, so each test starts by emptying the tables it reads and leaving only
+ * SUPER_ADMIN among this service's roles.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
-@Transactional
 class RoleControllerTest {
 
 	@Container
@@ -78,8 +74,8 @@ class RoleControllerTest {
 	static void settings(DynamicPropertyRegistry registry) {
 		registry.add("JWT_ISSUER", () -> TestTokens.ISSUER);
 		registry.add("JWT_AUDIENCE", () -> TestTokens.AUDIENCE);
-		registry.add("KEYCLOAK_BASE_URL", () -> "http://127.0.0.1:1");
-		registry.add("KEYCLOAK_CLIENT_SECRET", () -> "test-secret");
+		registry.add("KEYCLOAK_BASE_URL", KeycloakTestContainer::baseUrl);
+		registry.add("KEYCLOAK_CLIENT_SECRET", () -> KeycloakTestContainer.CLIENT_SECRET);
 		registry.add("GATEWAY_BASE_URL", () -> "http://127.0.0.1:2");
 		registry.add("JWT_JWK_SET_URI", tokens::jwkSetUri);
 	}
@@ -98,21 +94,27 @@ class RoleControllerTest {
 	@Autowired
 	private ObjectMapper objectMapper;
 
-	@Autowired
-	private EntityManager entityManager;
-
 	// No gateway in tests; each test says what the sync does, and checks whether it was called
 	@MockitoBean
 	private GatewaySyncClient gatewaySyncClient;
 
-	// No Keycloak in tests; the delete tests say which menus the role's realm role holds
-	@MockitoBean
+	@Autowired
 	private KeycloakClient keycloakClient;
 
+	@Autowired
+	private RoleCatalog roleCatalog;
+
 	@BeforeEach
-	void insertAdmin() {
+	void startClean() {
+		jdbc.update("DELETE FROM audit_log");
+		jdbc.update("DELETE FROM user_roles");
+		jdbc.update("DELETE FROM users");
+		// The SUPER_ADMIN rows come from the seed and stay
+		jdbc.update("DELETE FROM api_permissions WHERE permission_name <> 'SUPER_ADMIN'");
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
+		KeycloakRoles.resetToSuperAdminOnly(keycloakClient);
+		KeycloakMenus.resetToDefaults(keycloakClient);
 	}
 
 	// ---- GET /roles ----
@@ -168,7 +170,7 @@ class RoleControllerTest {
 
 	@Test
 	void roleHasEveryField() throws Exception {
-		UUID superAdminId = jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
+		UUID superAdminId = superAdminId();
 
 		getRoles("/" + superAdminId)
 				.andExpect(status().isOk())
@@ -190,6 +192,19 @@ class RoleControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.description").value(nullValue()))
 				.andExpect(jsonPath("$.data.isSystem").value(false));
+	}
+
+	@Test
+	void realmRoleThatIsNotOursIsHiddenAndIs404() throws Exception {
+		// e.g. a role the gateway sync made for another permission set: no cceAdmin mark
+		KeycloakRole other = keycloakClient.createRealmRole(otherRoleName(), Map.of());
+
+		getRoles("")
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data[*].name").value(contains("SUPER_ADMIN")));
+		getRoles("/" + other.id())
+				.andExpect(status().isNotFound())
+				.andExpect(jsonPath("$.error.code").value("ROLE_NOT_FOUND"));
 	}
 
 	@Test
@@ -222,7 +237,6 @@ class RoleControllerTest {
 				.andExpect(jsonPath("$.data.updatedAt").isNotEmpty())
 				.andReturn().getResponse().getContentAsString();
 		UUID id = UUID.fromString(objectMapper.readTree(body).path("data").path("id").asText());
-		sendPendingWrites();
 
 		List<Map<String, Object>> rows = jdbc.queryForList("SELECT http_method, uri_pattern FROM api_permissions"
 				+ " WHERE permission_name = 'FACILITY_ADMIN'");
@@ -246,7 +260,6 @@ class RoleControllerTest {
 	@Test
 	void defaultRowOpensMeAndMeMenusAtTheGateway() throws Exception {
 		postRole(role("FACILITY_ADMIN")).andExpect(status().isCreated());
-		sendPendingWrites();
 
 		String pattern = jdbc.queryForObject("SELECT uri_pattern FROM api_permissions"
 				+ " WHERE permission_name = 'FACILITY_ADMIN'", String.class);
@@ -287,8 +300,7 @@ class RoleControllerTest {
 		postRole(body)
 				.andExpect(status().isCreated())
 				.andExpect(jsonPath("$.data.isSystem").value(false));
-		Boolean isSystem = jdbc.queryForObject("SELECT is_system FROM roles WHERE name = 'FACILITY_ADMIN'", Boolean.class);
-		assertThat(isSystem).isFalse();
+		assertThat(roleCatalog.findByName("FACILITY_ADMIN").orElseThrow().isSystem()).isFalse();
 	}
 
 	@Test
@@ -343,6 +355,15 @@ class RoleControllerTest {
 	}
 
 	@Test
+	void nameOfAnotherKeycloakRoleIs409() throws Exception {
+		String name = otherRoleName();
+		keycloakClient.createRealmRole(name, Map.of());
+
+		expectCreateRejected(409, role(name), "DUPLICATE_ROLE_NAME",
+				"Keycloak already has a role named '" + name + "'. Choose another name.");
+	}
+
+	@Test
 	void nameUsedByAPermissionSetIs409() throws Exception {
 		jdbc.update("INSERT INTO api_permissions (permission_name, http_method, uri_pattern)"
 				+ " VALUES ('COLLECTOR_EVENTS_WRITE', 'POST', '/collector/v1/events')");
@@ -356,7 +377,7 @@ class RoleControllerTest {
 	@Test
 	void updateIs200WithBeforeAndAfter() throws Exception {
 		UUID id = insertRoleWithDescription("FACILITY_ADMIN", "Facility admin", "Runs one facility");
-		Timestamp updatedAtBefore = updatedAt(id);
+		Instant updatedAtBefore = updatedAt(id);
 
 		String reply = putRole(id, edit("FACILITY_ADMIN", "Site admin", "Runs one site"))
 				.andExpect(status().isOk())
@@ -364,11 +385,10 @@ class RoleControllerTest {
 				.andExpect(jsonPath("$.data.displayName").value("Site admin"))
 				.andExpect(jsonPath("$.data.description").value("Runs one site"))
 				.andReturn().getResponse().getContentAsString();
-		sendPendingWrites();
 
 		// The reply shows exactly the time that was stored
 		String repliedUpdatedAt = objectMapper.readTree(reply).path("data").path("updatedAt").asText();
-		assertThat(Instant.parse(repliedUpdatedAt)).isEqualTo(updatedAt(id).toInstant());
+		assertThat(Instant.parse(repliedUpdatedAt)).isEqualTo(updatedAt(id));
 
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.ROLE_UPDATED, id.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT entity_type, before ->> 'displayName' AS before_name,"
@@ -408,22 +428,19 @@ class RoleControllerTest {
 		putRole(id, edit("FACILITY_ADMIN", "Facility admin", null))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.description").value(nullValue()));
-		sendPendingWrites();
 
-		String description = jdbc.queryForObject("SELECT description FROM roles WHERE id = ?", String.class, id);
-		assertThat(description).isNull();
+		assertThat(roleCatalog.findById(id).orElseThrow().description()).isNull();
 		assertThat(count("SELECT count(*) FROM audit_log WHERE action = 'ROLE_UPDATED'")).isEqualTo(1);
 	}
 
 	@Test
 	void sameValuesWriteNothing() throws Exception {
 		UUID id = insertRoleWithDescription("FACILITY_ADMIN", "Facility admin", "Runs one facility");
-		Timestamp updatedAtBefore = updatedAt(id);
+		Instant updatedAtBefore = updatedAt(id);
 
 		putRole(id, edit("FACILITY_ADMIN", "Facility admin", "Runs one facility"))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.displayName").value("Facility admin"));
-		sendPendingWrites();
 
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 		assertThat(updatedAt(id)).isEqualTo(updatedAtBefore);
@@ -479,7 +496,7 @@ class RoleControllerTest {
 	@Test
 	void deleteIs204WithEverythingGone() throws Exception {
 		UUID id = insertRoleWithDescription("FACILITY_ADMIN", "Facility admin", null);
-		realmRoleWithMenus("FACILITY_ADMIN", "dashboard", "compliance");
+		linkMenus(id, "dashboard", "compliance");
 		jdbc.update("INSERT INTO api_permissions (permission_name, http_method, uri_pattern) VALUES"
 				+ " ('FACILITY_ADMIN', 'GET', '/admin/v1/me/menus'), ('FACILITY_ADMIN', 'GET', '/insights/v1/**')");
 		// Another permission set that must not be touched
@@ -489,11 +506,9 @@ class RoleControllerTest {
 		mockMvc.perform(delete("/admin/v1/roles/" + id).header("Authorization", "Bearer " + tokens.forUser("kc-admin")))
 				.andExpect(status().isNoContent())
 				.andExpect(content().string(""));
-		sendPendingWrites();
 
-		assertThat(count("SELECT count(*) FROM roles WHERE name = 'FACILITY_ADMIN'")).isZero();
-		// Its realm role is emptied, so a new role with the same name can't find these menus in it
-		verify(keycloakClient).removeComposites("realm-FACILITY_ADMIN", List.of(menuId("dashboard"), menuId("compliance")));
+		// The realm role is gone from Keycloak, its menus with it
+		assertThat(keycloakClient.findRealmRoleByName("FACILITY_ADMIN")).isEmpty();
 		assertThat(count("SELECT count(*) FROM api_permissions WHERE permission_name = 'FACILITY_ADMIN'")).isZero();
 		assertThat(count("SELECT count(*) FROM api_permissions WHERE permission_name = 'COLLECTOR_EVENTS_WRITE'"))
 				.isEqualTo(1);
@@ -530,14 +545,22 @@ class RoleControllerTest {
 	@Test
 	void deleteRoleHeldByAnInactiveUserIs409() throws Exception {
 		UUID id = insertRoleWithDescription("FACILITY_ADMIN", "Facility admin", null);
-		realmRoleWithMenus("FACILITY_ADMIN", "dashboard");
-		UUID ravi = jdbc.queryForObject("INSERT INTO users (keycloak_id, username, email, status)"
-				+ " VALUES ('kc-ravi', 'ravi', 'ravi@x.com', 'INACTIVE') RETURNING id", UUID.class);
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", ravi, id);
+		linkMenus(id, "dashboard");
+		// A disabled Keycloak user still holds the role: an INACTIVE user gets it back when activated
+		String raviId = keycloakClient.createUser("ravi-" + UUID.randomUUID().toString().substring(0, 8),
+				UUID.randomUUID() + "@x.com", "Ravi", "Kumar");
+		keycloakClient.assignRealmRoles(raviId, List.of("FACILITY_ADMIN"));
+		keycloakClient.setEnabled(raviId, false);
 
-		expectDeleteRejected(id, "ROLE_IN_USE", "'FACILITY_ADMIN' is still held by at least one user (active or not)."
-				+ " Remove it from those users first. Nothing was deleted.");
-		verify(keycloakClient, never()).removeComposites(anyString(), anyList());
+		try {
+			expectDeleteRejected(id, "ROLE_IN_USE", "'FACILITY_ADMIN' is still held by at least one user (active or"
+					+ " not). Remove it from those users first. Nothing was deleted.");
+			// Nothing was deleted: the role keeps its menus
+			assertThat(keycloakClient.listCompositeClientRoleIds(id.toString()))
+					.containsExactly(KeycloakMenus.find(keycloakClient, "dashboard").id());
+		} finally {
+			keycloakClient.deleteUser(raviId);
+		}
 	}
 
 	// ---- helpers ----
@@ -551,35 +574,19 @@ class RoleControllerTest {
 		mockMvc.perform(delete("/admin/v1/roles/" + id).header("Authorization", "Bearer " + tokens.forUser("kc-admin")))
 				.andExpect(status().isConflict())
 				.andExpect(content().json(errorJson(code, message), JsonCompareMode.STRICT));
-		sendPendingWrites();
 
-		assertThat(count("SELECT count(*) FROM roles WHERE id = '" + id + "'")).isEqualTo(1);
+		assertThat(roleCatalog.findById(id)).isPresent();
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 		verifyNoInteractions(gatewaySyncClient);
 	}
 
-	/** The role's realm role in the mocked Keycloak holds these menus, and they are the only menus. */
-	private void realmRoleWithMenus(String roleName, String... menuKeys) {
-		String realmRoleId = "realm-" + roleName;
-		when(keycloakClient.findRealmRoleByName(roleName))
-				.thenReturn(Optional.of(new KeycloakRole(realmRoleId, roleName, Map.of())));
+	/** Puts these default menus inside the role's realm role. */
+	private void linkMenus(UUID roleId, String... menuKeys) {
 		List<String> ids = new ArrayList<>();
-		List<KeycloakRole> menus = new ArrayList<>();
-		int sortOrder = 10;
 		for (String key : menuKeys) {
-			ids.add(menuId(key));
-			menus.add(new KeycloakRole(menuId(key), "menu:" + key,
-					Map.of("label", key, "path", "/" + key, "type", "NAV", "sortOrder", String.valueOf(sortOrder),
-							"isActive", "true")));
-			sortOrder = sortOrder + 10;
+			ids.add(KeycloakMenus.find(keycloakClient, key).id());
 		}
-		when(keycloakClient.listCompositeClientRoleIds(realmRoleId)).thenReturn(ids);
-		when(keycloakClient.listClientRoles()).thenReturn(menus);
-	}
-
-	/** A fixed id per menu key, so the stubs and the checks agree. */
-	private String menuId(String key) {
-		return UUID.nameUUIDFromBytes(key.getBytes()).toString();
+		keycloakClient.addComposites(roleId.toString(), ids);
 	}
 
 	private ResultActions putRole(UUID id, Map<String, Object> body) throws Exception {
@@ -589,17 +596,16 @@ class RoleControllerTest {
 				.content(objectMapper.writeValueAsString(body)));
 	}
 
-	/** The given error; the role row is unchanged, no audit row, no sync. */
+	/** The given error; the role is unchanged in Keycloak, no audit row, no sync. */
 	private void expectUpdateRejected(UUID id, Map<String, Object> body, int status, String code, String message)
 			throws Exception {
-		Map<String, Object> rowBefore = jdbc.queryForMap("SELECT * FROM roles WHERE id = ?", id);
+		RoleResponse before = roleCatalog.findById(id).orElseThrow();
 
 		putRole(id, body)
 				.andExpect(status().is(status))
 				.andExpect(content().json(errorJson(code, message), JsonCompareMode.STRICT));
-		sendPendingWrites();
 
-		assertThat(jdbc.queryForMap("SELECT * FROM roles WHERE id = ?", id)).isEqualTo(rowBefore);
+		assertThat(roleCatalog.findById(id)).contains(before);
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 		verifyNoInteractions(gatewaySyncClient);
 	}
@@ -618,16 +624,15 @@ class RoleControllerTest {
 	}
 
 	private UUID insertRoleWithDescription(String name, String displayName, String description) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name, description) VALUES (?, ?, ?) RETURNING id",
-				UUID.class, name, displayName, description);
+		return KeycloakRoles.create(keycloakClient, name, displayName, description);
 	}
 
 	private UUID superAdminId() {
-		return jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
+		return KeycloakRoles.id(keycloakClient, "SUPER_ADMIN");
 	}
 
-	private Timestamp updatedAt(UUID id) {
-		return jdbc.queryForObject("SELECT updated_at FROM roles WHERE id = ?", Timestamp.class, id);
+	private Instant updatedAt(UUID id) {
+		return roleCatalog.findById(id).orElseThrow().updatedAt();
 	}
 
 	private ResultActions postRole(Map<String, Object> body) throws Exception {
@@ -645,9 +650,8 @@ class RoleControllerTest {
 		postRole(body)
 				.andExpect(status().is(status))
 				.andExpect(content().json(errorJson(code, message), JsonCompareMode.STRICT));
-		sendPendingWrites();
 
-		assertThat(count("SELECT count(*) FROM roles")).isEqualTo(1);
+		assertThat(roleCatalog.all()).extracting(RoleResponse::name).containsExactly("SUPER_ADMIN");
 		assertThat(count("SELECT count(*) FROM api_permissions")).isEqualTo(permissionsBefore);
 		assertThat(count("SELECT count(*) FROM audit_log")).isZero();
 		verifyNoInteractions(gatewaySyncClient);
@@ -662,18 +666,17 @@ class RoleControllerTest {
 		return body;
 	}
 
-	/** The test's transaction never commits, so plain SQL sees Hibernate's queued writes only after a flush. */
-	private void sendPendingWrites() {
-		entityManager.flush();
-	}
-
 	private int count(String sql) {
 		return jdbc.queryForObject(sql, Integer.class);
 	}
 
+	/** A realm role name no other test uses; Keycloak keeps realm roles between tests. */
+	private String otherRoleName() {
+		return "OTHER_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+	}
+
 	private UUID insertRole(String name) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id",
-				UUID.class, name, name);
+		return KeycloakRoles.create(keycloakClient, name, name, null);
 	}
 
 	private String errorJson(String code, String message) throws Exception {

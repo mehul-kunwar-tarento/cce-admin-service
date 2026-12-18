@@ -2,7 +2,6 @@ package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.net.URI;
@@ -24,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -83,6 +83,7 @@ class UserRolesRaceTest {
 
 	private final HttpClient http = HttpClient.newHttpClient();
 
+	private FakeKeycloakRoles keycloak;
 	private UUID admin;
 	private UUID alice;
 	private UUID nurse;
@@ -94,18 +95,17 @@ class UserRolesRaceTest {
 	void insertUsersAndRoles() {
 		admin = insertUser("admin", "ACTIVE");
 		alice = insertUser("alice", "ACTIVE");
-		nurse = insertRole("NURSE");
-		pharmacist = insertRole("PHARMACIST");
-		doctor = insertRole("DOCTOR");
-		giveRole(alice, nurse);
-		giveRole(alice, pharmacist);
+		keycloak = new FakeKeycloakRoles(keycloakClient);
+		nurse = keycloak.addRole("NURSE", "NURSE");
+		pharmacist = keycloak.addRole("PHARMACIST", "PHARMACIST");
+		doctor = keycloak.addRole("DOCTOR", "DOCTOR");
+		keycloak.give("kc-alice", "NURSE");
+		keycloak.give("kc-alice", "PHARMACIST");
 	}
 
 	@AfterEach
 	void removeRows() {
-		jdbc.update("DELETE FROM user_roles");
 		jdbc.update("DELETE FROM users");
-		jdbc.update("DELETE FROM roles WHERE name IN ('NURSE', 'PHARMACIST', 'DOCTOR')");
 		jdbc.update("DELETE FROM audit_log");
 	}
 
@@ -135,12 +135,12 @@ class UserRolesRaceTest {
 			expected.add(200);
 		}
 		assertThat(statuses).isEqualTo(expected);
-		assertThat(roleNamesOf(alice)).containsExactly("DOCTOR", "PHARMACIST");
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("DOCTOR", "PHARMACIST");
 		assertThat(auditRows("USER_ROLES_UPDATED")).isEqualTo(1);
 		// Keycloak was asked once: the others waited at the lock and then found nothing to change
 		verify(keycloakClient).assignRealmRoles("kc-alice", List.of("DOCTOR"));
 		verify(keycloakClient).removeRealmRoles("kc-alice", List.of("NURSE"));
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 	}
 
 	private HttpResponse<String> putRolesOverHttp(String body) throws Exception {
@@ -165,20 +165,6 @@ class UserRolesRaceTest {
 		return jdbc.queryForObject("INSERT INTO users (keycloak_id, username, email, first_name, last_name, status)"
 				+ " VALUES (?, ?, ?, 'A', 'B', ?) RETURNING id", UUID.class, "kc-" + username, username,
 				username + "@example.org", status);
-	}
-
-	private UUID insertRole(String name) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id", UUID.class,
-				name, name);
-	}
-
-	private void giveRole(UUID userId, UUID roleId) {
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", userId, roleId);
-	}
-
-	private List<String> roleNamesOf(UUID userId) {
-		return jdbc.queryForList("SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
-				+ " WHERE ur.user_id = ? ORDER BY r.name", String.class, userId);
 	}
 
 	private int auditRows(String action) {

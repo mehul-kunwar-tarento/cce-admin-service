@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -78,8 +79,8 @@ class UserQueryControllerTest {
 	@MockitoBean
 	private KeycloakClient keycloakClient;
 
+	private FakeKeycloakRoles keycloak;
 	private UUID nurse;
-	private UUID pharmacist;
 	private UUID alice;
 
 	/**
@@ -89,18 +90,19 @@ class UserQueryControllerTest {
 	@BeforeEach
 	void insertUsers() {
 		insertUser("admin", "admin@x.com", "Ad", "Min", "ACTIVE", null);
-		nurse = insertRole("NURSE", "Nurse");
-		pharmacist = insertRole("PHARMACIST", "Pharmacist");
+		keycloak = new FakeKeycloakRoles(keycloakClient);
+		nurse = keycloak.addRole("NURSE", "Nurse");
+		keycloak.addRole("PHARMACIST", "Pharmacist");
 
 		alice = insertUser("alice", "alice@example.org", "Alice", "Otieno", "ACTIVE", "KE-001");
 		jdbc.update("UPDATE users SET last_login_at = ? WHERE id = ?", Timestamp.from(LOGIN), alice);
-		giveRole(alice, pharmacist);
-		giveRole(alice, nurse);
+		keycloak.give("kc-alice", "PHARMACIST");
+		keycloak.give("kc-alice", "NURSE");
 
-		UUID bob = insertUser("bob", "bob@example.org", "Malia", "Mwangi", "INACTIVE", null);
-		giveRole(bob, nurse);
-		UUID carol = insertUser("carol", "carol@example.org", "Carol", "Kalimo", "LOCKED", null);
-		giveRole(carol, nurse);
+		insertUser("bob", "bob@example.org", "Malia", "Mwangi", "INACTIVE", null);
+		keycloak.give("kc-bob", "NURSE");
+		insertUser("carol", "carol@example.org", "Carol", "Kalimo", "LOCKED", null);
+		keycloak.give("kc-carol", "NURSE");
 		insertUser("dave", "dave.ali@example.org", "Dave", "Njoroge", "ACTIVE", null);
 		insertUser("eve", "eve@example.org", "Eve", "Wanjiru", "ACTIVE", "ke-001");
 	}
@@ -174,6 +176,17 @@ class UserQueryControllerTest {
 	}
 
 	@Test
+	void realmRoleThatIsNotOursMatchesNobody() throws Exception {
+		UUID foreign = keycloak.addForeignRole("COLLECTOR_EVENTS_WRITE");
+		keycloak.give("kc-alice", "COLLECTOR_EVENTS_WRITE");
+
+		list("?roleId=" + foreign)
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data").value(empty()))
+				.andExpect(jsonPath("$.pagination.total").value(0));
+	}
+
+	@Test
 	void facilityScopeIsAnExactMatch() throws Exception {
 		list("?facilityScope=KE-001")
 				.andExpect(jsonPath("$.data[*].username").value(contains("alice")));
@@ -196,6 +209,18 @@ class UserQueryControllerTest {
 				.andExpect(jsonPath("$.data[0].facilityScope").value("KE-001"))
 				.andExpect(jsonPath("$.data[0].lastLoginAt").value("2026-11-20T09:14:03Z"))
 				.andExpect(jsonPath("$.data[0].createdAt").isNotEmpty());
+	}
+
+	@Test
+	void realmRolesThatAreNotOursAreNotShown() throws Exception {
+		keycloak.addForeignRole("COLLECTOR_EVENTS_WRITE");
+		keycloak.give("kc-alice", "COLLECTOR_EVENTS_WRITE");
+
+		// default-roles-cce, which every Keycloak user holds, is left out too
+		list("?q=alice")
+				.andExpect(jsonPath("$.data[0].roles[*].name").value(contains("NURSE", "PHARMACIST")));
+		mockMvc.perform(get("/admin/v1/users/" + alice).header("Authorization", "Bearer " + tokens.forUser("kc-admin")))
+				.andExpect(jsonPath("$.data.roles[*].name").value(contains("NURSE", "PHARMACIST")));
 	}
 
 	@Test
@@ -242,14 +267,5 @@ class UserQueryControllerTest {
 		return jdbc.queryForObject("INSERT INTO users (keycloak_id, username, email, first_name, last_name, status,"
 				+ " facility_scope) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id", UUID.class, "kc-" + username, username,
 				email, firstName, lastName, status, facilityScope);
-	}
-
-	private UUID insertRole(String name, String displayName) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id", UUID.class,
-				name, displayName);
-	}
-
-	private void giveRole(UUID userId, UUID roleId) {
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", userId, roleId);
 	}
 }

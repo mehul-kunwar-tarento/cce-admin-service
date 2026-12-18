@@ -2,8 +2,6 @@ package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -21,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -113,7 +112,7 @@ class UserUpdateControllerTest {
 				.andExpect(jsonPath("$.data.facilityScope").value("KE-001"));
 
 		verify(keycloakClient).updateUser("kc-alice", "alice.o@example.org", "Alicia", "Otieno-Kamau");
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		Map<String, Object> row = row(alice);
 		assertThat(row).containsEntry("email", "alice.o@example.org").containsEntry("first_name", "Alicia")
@@ -135,7 +134,7 @@ class UserUpdateControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.facilityScope").value("KE-002"));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(row(alice)).containsEntry("facility_scope", "KE-002");
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.USER_UPDATED, alice.toString());
@@ -148,7 +147,7 @@ class UserUpdateControllerTest {
 
 		entityManager.flush();
 		assertThat(row(alice).get("facility_scope")).isNull();
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 	}
 
 	@Test
@@ -158,7 +157,7 @@ class UserUpdateControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.email").value("alice@example.org"));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(((Timestamp) row(alice).get("updated_at")).toInstant()).isEqualTo(OLD);
 		assertThat(auditRows("USER_UPDATED")).isZero();
@@ -214,7 +213,7 @@ class UserUpdateControllerTest {
 				.andExpect(jsonPath("$.error.code").value(code))
 				.andExpect(jsonPath("$.error.message").value(message));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(row(alice)).containsEntry("email", "alice@example.org").containsEntry("first_name", "Alice");
 		assertThat(auditRows("USER_UPDATED")).isZero();

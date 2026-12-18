@@ -28,6 +28,8 @@ import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.bootstrap.MenuSeedRunner;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.client.KeycloakRole;
+import org.openphc.cce.admin.support.KeycloakRoles;
 import org.openphc.cce.admin.support.KeycloakMenus;
 import org.openphc.cce.admin.support.KeycloakTestContainer;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -103,10 +105,9 @@ class RoleMenuControllerTest {
 		jdbc.update("DELETE FROM role_menus");
 		jdbc.update("DELETE FROM user_roles");
 		jdbc.update("DELETE FROM users");
-		// SUPER_ADMIN comes from the seed and stays
-		jdbc.update("DELETE FROM roles WHERE is_system = false");
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
+		KeycloakRoles.resetToSuperAdminOnly(keycloakClient);
 		KeycloakMenus.resetToDefaults(keycloakClient);
 	}
 
@@ -159,7 +160,7 @@ class RoleMenuControllerTest {
 
 	@Test
 	void roleWithoutMenusHasEmptyList() throws Exception {
-		UUID superAdminId = jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
+		UUID superAdminId = KeycloakRoles.id(keycloakClient, "SUPER_ADMIN");
 
 		getMenus(superAdminId.toString())
 				.andExpect(status().isOk())
@@ -385,24 +386,19 @@ class RoleMenuControllerTest {
 				"Invalid request: id has an invalid value.");
 	}
 
-	// ---- role not in Keycloak yet ----
+	// ---- a realm role that isn't one of this service's ----
 
 	@Test
-	void roleNotInKeycloakYetHasNoMenus() throws Exception {
-		UUID id = insertRoleOnlyInOurTable("ROLE_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
+	void realmRoleThatIsNotOursIs404() throws Exception {
+		// e.g. a role the gateway sync made for another permission set: no cceAdmin mark
+		KeycloakRole other = keycloakClient.createRealmRole(
+				"OTHER_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(), Map.of());
 
-		getMenus(id.toString())
-				.andExpect(status().isOk())
-				.andExpect(content().json("{\"data\": []}", JsonCompareMode.STRICT));
-	}
-
-	@Test
-	void roleNotInKeycloakYetCantTakeMenus() throws Exception {
-		UUID id = insertRoleOnlyInOurTable("ROLE_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
-
-		expectPutRejected(id.toString(), menuIdsBody("dashboard"), 502, "KEYCLOAK_SYNC_FAILED",
-				"Role not in Keycloak yet. Retry POST /admin/v1/roles/" + id + "/sync, then save the menus again."
-						+ " Nothing was changed.");
+		getMenus(other.id())
+				.andExpect(status().isNotFound())
+				.andExpect(jsonPath("$.error.code").value("ROLE_NOT_FOUND"));
+		expectPutRejected(other.id(), menuIdsBody("dashboard"), 404, "ROLE_NOT_FOUND",
+				"No role with id " + other.id() + ".");
 		verify(keycloakClient, never()).addComposites(anyString(), anyList());
 	}
 
@@ -448,28 +444,17 @@ class RoleMenuControllerTest {
 	}
 
 	private UUID superAdminId() {
-		return jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
+		return KeycloakRoles.id(keycloakClient, "SUPER_ADMIN");
 	}
 
-	/**
-	 * A role in our table and its realm role in Keycloak, as gateway sync leaves them. Keycloak keeps realm roles
-	 * between tests, so the name gets a part of its own.
-	 */
+	/** A role of this service in Keycloak, as POST /roles leaves it. */
 	private UUID insertRole(String name) {
-		String uniqueName = name + "_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-		keycloakClient.createRealmRole(uniqueName, Map.of());
-		return insertRoleOnlyInOurTable(uniqueName);
+		return KeycloakRoles.create(keycloakClient, name, name, null);
 	}
 
-	/** A role whose gateway sync hasn't worked yet: no realm role in Keycloak. */
-	private UUID insertRoleOnlyInOurTable(String name) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id",
-				UUID.class, name, name);
-	}
-
+	// A role's id is the id of its realm role
 	private String realmRoleId(UUID roleId) {
-		String name = jdbc.queryForObject("SELECT name FROM roles WHERE id = ?", String.class, roleId);
-		return keycloakClient.findRealmRoleByName(name).orElseThrow().id();
+		return roleId.toString();
 	}
 
 	private void insertNav(String key, int sortOrder) {

@@ -111,7 +111,7 @@ flowchart TD
     K1 -->|OK| K2["Keycloak: assign realm roles<br/>(picked from the user's available roles)"]
 
     K2 -->|"fails, e.g. no realm role NURSE"| U["Undo once:<br/>Keycloak delete user"]
-    K2 -->|OK| D["DB transaction:<br/>users + user_roles + audit USER_CREATED"]
+    K2 -->|OK| D["DB transaction:<br/>users + audit USER_CREATED<br/>(role links only in Keycloak since S16)"]
     D -->|"fails (rolled back)"| U
     D -->|OK| OK["201 Created<br/>{id, username, email, status, roles}"]
 
@@ -254,6 +254,9 @@ flowchart TD
         RPS[RolePermissionService]
         MS[MenuService]
         CAT["MenuCatalog<br/>(reads menus from Keycloak)"]
+        RCAT["RoleCatalog<br/>(reads our roles from Keycloak)"]
+        LOCK["RoleLock<br/>(advisory lock per role id)"]
+        RF[RoleFinder]
     end
 
     subgraph client
@@ -268,6 +271,7 @@ flowchart TD
         BAR[BootstrapAdminRunner]
         BAS[BootstrapAdminService]
         MSR[MenuSeedRunner]
+        SAR[SuperAdminRoleRunner]
     end
 
     MeC --> MeS
@@ -278,9 +282,11 @@ flowchart TD
     MC --> MS
 
     UCS & UUS & USS & URS & PRS --> KCC
-    MS & RMS & MeS --> CAT
-    CAT & MS & RMS & MeS --> KCC
-    RS --> RMS
+    MS & RMS & MeS & RS --> CAT
+    RS & RMS & RPS & MS & MeS & UQS & URS & RF --> RCAT
+    UCS & URS --> RF
+    RMS & RPS --> LOCK
+    CAT & RCAT & MS & RMS & MeS & RS --> KCC
     RS & RPS --> GSC
 
     MeS & UCS & UQS & UUS & USS & URS & RS & RMS & RPS & MS --> REPO
@@ -288,7 +294,7 @@ flowchart TD
     AW --> REPO
 
     BAR --> KCC
-    MSR --> KCC
+    MSR & SAR --> KCC
     BAR --> BAS
     BAS --> REPO
     BAS --> AW
@@ -340,23 +346,23 @@ kept; that is expected locally.
 
 ## 8. Create a Role
 
-`POST /admin/v1/roles` (S6, D4, D11).
+`POST /admin/v1/roles` (S6, D4, D11; on Keycloak since S16, D15 rule 4).
 
 ```mermaid
 sequenceDiagram
     participant C as Caller
     participant RS as RoleService
+    participant KC as Keycloak
     participant DB as PostgreSQL
     participant GS as GatewaySyncClient
     participant GW as gateway-service
-    participant KC as Keycloak
 
     C->>RS: POST /roles {name, displayName, description}
     RS->>RS: name matches ^[A-Z][A-Z0-9_]*$? displayName present?
     alt invalid
         RS-->>C: 400 VALIDATION_ERROR
     end
-    RS->>DB: roles WHERE name = ?
+    RS->>KC: realm role NAME marked cceAdmin=true?
     alt exists
         RS-->>C: 409 DUPLICATE_ROLE_NAME
     end
@@ -364,28 +370,40 @@ sequenceDiagram
     alt exists (e.g. COLLECTOR_EVENTS_WRITE)
         RS-->>C: 409 DUPLICATE_ROLE_NAME "…existing permission set in the gateway…"
     end
+    RS->>KC: any other realm role NAME?
+    alt exists (e.g. default-roles-cce)
+        RS-->>C: 409 DUPLICATE_ROLE_NAME "Keycloak already has a role named …"
+    end
 
+    RS->>KC: create realm role NAME<br/>attributes cceAdmin, displayName, description, isSystem=false, createdAt, updatedAt
+    alt Keycloak 409, or 500 with the role there afterwards (a race)
+        RS-->>C: 409 DUPLICATE_ROLE_NAME
+    end
     RS->>DB: BEGIN
-    RS->>DB: INSERT roles (is_system = false)
     RS->>DB: INSERT api_permissions (NAME, GET, /admin/v1/me/**)
     RS->>DB: INSERT audit_log ROLE_CREATED
     RS->>DB: COMMIT
+    alt save fails
+        RS->>KC: delete realm role NAME (once; if that fails too, ERROR log)
+        RS-->>C: 500 INTERNAL_ERROR
+    end
 
     RS->>GS: sync(roleId)
     GS->>GW: POST /api/permissions/sync-to-keycloak
-    GW->>KC: create realm role NAME
+    GW->>KC: write realm role NAME's description from its rules
     alt sync OK
         GS-->>RS: OK
         RS-->>C: 201 Created
     else sync failed (§4)
         GS-->>RS: GatewaySyncException(cause)
         RS-->>C: 502 "Role created. {cause} Retry with POST /admin/v1/roles/{id}/sync."
-        Note over C,DB: role, default row and audit stay saved
+        Note over C,DB: realm role, default row and audit stay saved
     end
 ```
 
-Because of the default row, the realm role exists in Keycloak from the moment the role is created,
-so the role can be given to a user straight away (D4; PRD §9 "Ordering").
+The service creates the realm role itself, so the role exists in Keycloak from the moment it is
+created, even while the gateway is down, and can be given to a user straight away (D4; PRD §9
+"Ordering"). The role's id is its Keycloak id.
 
 ## 9. Save a Role's Permissions
 
@@ -396,7 +414,7 @@ flowchart TD
     A["PUT /roles/{id}/permissions"] --> C["Cleaning: method trimmed + upper-cased,<br/>pattern ends trimmed, blank notes = none"]
     C --> S1{"1. Body valid?<br/>list and rows present, method in GET/POST/PUT/PATCH/DELETE,<br/>uriPattern starts with / and ≤ 512, category ≤ 255"}
     S1 -->|No| E400A["400 VALIDATION_ERROR"]
-    S1 -->|Yes| S2{"2. Role exists?<br/>(row locked until commit)"}
+    S1 -->|Yes| S2{"2. Role exists in Keycloak, ours?<br/>(advisory lock on its id until commit)"}
     S2 -->|No| E404["404 ROLE_NOT_FOUND"]
     S2 -->|Yes| S3{"3. System role?"}
     S3 -->|Yes| E409["409 SYSTEM_ROLE_IMMUTABLE"]
@@ -426,20 +444,20 @@ permission sets are never touched (D11).
 
 ## 10. Delete a Role
 
-`DELETE /admin/v1/roles/{id}` (D10).
+`DELETE /admin/v1/roles/{id}` (D10; on Keycloak since S16, D15 rule 5).
 
 ```mermaid
 flowchart TD
-    A["DELETE /roles/{id}"] --> C1{"Role exists?"}
+    A["DELETE /roles/{id}"] --> C1{"Role exists?<br/>(realm role with that id, marked cceAdmin=true)"}
     C1 -->|No| E404["404 ROLE_NOT_FOUND"]
     C1 -->|Yes| C2{"System role?"}
     C2 -->|Yes| E409S["409 SYSTEM_ROLE_IMMUTABLE"]
-    C2 -->|No| C3{"Any user_roles rows?<br/>(ACTIVE, INACTIVE or LOCKED users)"}
+    C2 -->|No| C3{"Any Keycloak user holds the realm role?<br/>(enabled or not)"}
     C3 -->|Yes| E409U["409 ROLE_IN_USE"]
-    C3 -->|No| T["One transaction:<br/>4. DELETE api_permissions WHERE permission_name = name<br/>(and role_menus rows left from before S15)<br/>5. DELETE roles<br/>6. Keycloak: take every menu out of the realm role<br/>(fails → transaction rolled back, 502)<br/>7. audit ROLE_DELETED (before = role + menus + permissions)"]
-    T --> SY{"8. Gateway sync OK?<br/>(gateway finds no rows → deletes realm role)"}
+    C3 -->|No| T["One transaction:<br/>4. DELETE api_permissions WHERE permission_name = name<br/>5. audit ROLE_DELETED (before = role + menus + permissions)<br/>6. Keycloak: delete the realm role (its menus go with it)<br/>(fails → transaction rolled back, 502)"]
+    T --> SY{"7. Gateway sync OK?<br/>(gateway drops the role's rules)"}
     SY -->|Yes| OK["204 No Content"]
-    SY -->|No| E502["502 KEYCLOAK_SYNC_FAILED<br/>'Role deleted. Keycloak still has realm role NAME<br/>until the next successful sync of any role.'"]
+    SY -->|No| E502["502 KEYCLOAK_SYNC_FAILED<br/>'Role deleted. Gateway sync failed: … The gateway keeps the rules of NAME<br/>until the next successful sync of any role; no token carries the role any more.'"]
 
     style OK fill:#e8f5e9
     style E502 fill:#fff3e0
@@ -449,7 +467,7 @@ flowchart TD
 ```
 
 After a failed sync, `POST /roles/{id}/sync` can't be used (the role is gone, 404); the next
-successful sync of any role removes the leftover realm role (D10 option a).
+successful sync of any role drops the leftover rules (D10 option a).
 
 ## 11. Change Status / Roles
 
@@ -469,12 +487,12 @@ sequenceDiagram
     alt same status / same role set as now
         Svc-->>C: 200 — no Keycloak call, no audit
     end
-    Svc->>DB: BEGIN, update users.status or user_roles
+    Svc->>DB: BEGIN, lock the user row; update users.status (roles: no row, since S16)
     Svc->>DB: INSERT audit_log (USER_DEACTIVATED, USER_ROLES_UPDATED, …)
 
     alt status
         Svc->>KC: setEnabled(false | true)
-    else roles: [A,B] → [B,C]
+    else roles: [A,B] → [B,C] (current = the user's realm roles that are ours)
         Svc->>KC: assignRealmRoles([C])
         Svc->>KC: removeRealmRoles([A])
     end
@@ -493,7 +511,9 @@ sequenceDiagram
 ```
 
 No undo here: reverting could overwrite something that changed in the meantime, so a person fixes
-it (D8). Deactivation keeps `user_roles`, so re-activation restores the same access (B-34).
+it (D8). Deactivation keeps the user's realm role mappings, so re-activation restores the same
+access (B-34). Since S16 a role change is Keycloak-only: realm roles that aren't ours
+(`default-roles-cce`, gateway capability roles) are never removed.
 
 As built (S10): both endpoints first lock the user row (`findLockedById`), so a second request for the
 same user waits and then finds nothing to do. Our rows are written and flushed **before** the Keycloak
@@ -525,7 +545,7 @@ flowchart TD
     F -->|No| E2["ERROR '… has no realm role SUPER_ADMIN'<br/>no rows, keep running"]
     F -->|Yes| G{"Has an email?"}
     G -->|No| E3["ERROR '{username} has no email in Keycloak'<br/>no rows, keep running"]
-    G -->|Yes| T["One transaction:<br/>users (keycloak_id, username, email, names, ACTIVE)<br/>user_roles → SUPER_ADMIN<br/>audit BOOTSTRAP_ADMIN_LINKED, actor SYSTEM"]
+    G -->|Yes| T["One transaction:<br/>users (keycloak_id, username, email, names, ACTIVE)<br/>audit BOOTSTRAP_ADMIN_LINKED, actor SYSTEM<br/>(SUPER_ADMIN stays a Keycloak role mapping; no user_roles row since S16)"]
     T --> OK["INFO 'bootstrap admin {username} linked'"]
 
     style OK fill:#e8f5e9
@@ -542,12 +562,13 @@ the admin is linked, their valid token gets 403 `FORBIDDEN` (B-12).
 ## 13. Building `/me/menus`
 
 `GET /admin/v1/me/menus` (S12, B-21). Read-only; no audit. Since S15 the menus come from Keycloak
-(data dictionary §8.4).
+(data dictionary §8.4), and since S16 the caller's roles do too. `GET /me` takes its `roles` from
+the same first step.
 
 ```mermaid
 flowchart TD
-    A["GET /me/menus"] --> R["Caller's role names<br/>from user_roles (DB, not the token)"]
-    R --> K["Keycloak, per role: realm role of that name<br/>→ the menu ids inside it<br/>(no realm role yet → none)<br/>Each menu id once"]
+    A["GET /me/menus"] --> R["Caller's roles from Keycloak (not the token):<br/>the user's realm role names + all realm roles,<br/>kept: the ones marked cceAdmin=true"]
+    R --> K["Keycloak, per role, by its id:<br/>the menu ids inside it<br/>Each menu id once"]
     K --> Q["All menus from Keycloak (MenuCatalog),<br/>sorted by sortOrder, key;<br/>keep the given ones"]
     Q --> N["Pass 1: each active NAV → top-level list"]
     N --> D["Pass 2: each active DETAIL → children of its NAV<br/>if that NAV is in the list; otherwise left out<br/>(parent not given, or inactive)"]
