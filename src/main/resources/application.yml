@@ -50,7 +50,7 @@ cce:
     # This service's own login to the Keycloak Admin API; from the environment, never written in a file
     client-secret: ${KEYCLOAK_CLIENT_SECRET}
     # Create the default menus that Keycloak lacks, on every start
-    seed-menus: true
+    seed-keycloak: true
   gateway:
     # The gateway's address; required, the localhost value lives only in application-local.yml
     base-url: ${GATEWAY_BASE_URL}

@@ -281,7 +281,7 @@ What happens at startup:
 3. `MenuSeedRunner` creates in Keycloak the default menus it doesn't have yet, as roles
    `menu:<key>` of client `cce-admin-service` (S15), and logs `menus seeded: created N, already there M`.
    Menus already there are never changed. If Keycloak is down it logs an ERROR, keeps running, and
-   tries again on the next start. Turned off by `cce.keycloak.seed-menus: false` (only the tests do).
+   tries again on the next start. Turned off by `cce.keycloak.seed-keycloak: false` (only the tests do).
 
 Until `superadmin` is linked, its valid token gets 403 `FORBIDDEN` — the service only accepts
 local ACTIVE users (B-12).

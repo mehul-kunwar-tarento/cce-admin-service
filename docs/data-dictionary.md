@@ -280,7 +280,7 @@ Patients is its own top-level NAV, as B-02 requires. All 12 are `is_active = tru
 `MenuSeedRunner` (S15) creates, in Keycloak, each of the 12 menus of §2.1 that is missing, on every
 start. A menu that is already there is never changed, so a restart doesn't undo an admin's edit; a
 default menu an admin deleted comes back on the next start. No audit row. Keycloak down → ERROR log,
-startup goes on, the next start tries again. Off when `cce.keycloak.seed-menus` is `false` (§7.4).
+startup goes on, the next start tries again. Off when `cce.keycloak.seed-keycloak` is `false` (§7.4).
 
 ## 3. Allowed Values
 
@@ -514,9 +514,9 @@ from `JWT_ISSUER`. Outside `local`, a missing or empty `JWT_ISSUER` / `JWT_AUDIE
 | `KEYCLOAK_REALM` | `cce` | — | No | S2a |
 | `KEYCLOAK_CLIENT_ID` | `cce-admin-service` | — | No | S2a |
 | `KEYCLOAK_CLIENT_SECRET` | — | — (secret; from `.env`) | Yes | S2a |
-| `cce.keycloak.seed-menus` (YAML only) | `true` | — | No | S15 |
+| `cce.keycloak.seed-keycloak` (YAML only) | `true` | — | No | S15 |
 
-`seed-menus` turns the startup menu seed on or off (§2.4). Only the Spring tests set it to `false`
+`seed-keycloak` turns the startup seed (menus, and marking SUPER_ADMIN from S16) on or off (§2.4). Only the Spring tests set it to `false`
 (`src/test/resources/config/application.properties`), because they replace Keycloak with a mock.
 
 Timeout: 10s to connect and 10s to answer (fixed, `KeycloakAdminClient.TIMEOUT`). A missing

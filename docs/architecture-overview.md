@@ -244,7 +244,7 @@ org/openphc/cce/admin/
 │   ├── BootstrapAdminRunner.java                  #   ApplicationRunner: lowercased username, Keycloak lookup, ERROR + keep running on any failure (S2a)
 │   ├── BootstrapAdminService.java                 #   One @Transactional insert: users + user_roles + audit (S2a)
 │   ├── DefaultMenus.java                          #   The 12 default menus as a Java list (S15)
-│   └── MenuSeedRunner.java                        #   ApplicationRunner: creates missing menu:<key> client roles, never edits; off by cce.keycloak.seed-menus (S15)
+│   └── MenuSeedRunner.java                        #   ApplicationRunner: creates missing menu:<key> client roles, never edits; off by cce.keycloak.seed-keycloak (S15)
 │
 ├── audit/
 │   ├── AuditAction.java                           #   Enum of action names (S4; each later sub-task adds its own)

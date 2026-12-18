@@ -14,6 +14,7 @@ import org.openphc.cce.admin.repository.RoleMenuRepository;
 import org.openphc.cce.admin.repository.RoleRepository;
 import org.openphc.cce.admin.repository.UserRepository;
 import org.openphc.cce.admin.repository.UserRoleRepository;
+import org.openphc.cce.admin.service.RoleLock;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -72,6 +73,10 @@ class OpenApiTest {
 	// RoleService reads rows back through it; nothing here creates a role
 	@MockitoBean
 	private EntityManager entityManager;
+
+	// Locks a role through the database, which these tests leave out
+	@MockitoBean
+	private RoleLock roleLock;
 
 	@Test
 	void apiDocsHaveOurTitleAndListHealth() throws Exception {
