@@ -5,48 +5,48 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
 import org.openphc.cce.admin.client.KeycloakClient;
-import org.openphc.cce.admin.client.KeycloakRole;
 import org.openphc.cce.admin.dto.MeResponse;
 import org.openphc.cce.admin.dto.MenuNode;
 import org.openphc.cce.admin.dto.MenuSnapshot;
+import org.openphc.cce.admin.dto.RoleResponse;
 import org.openphc.cce.admin.entity.MenuType;
 import org.openphc.cce.admin.entity.User;
 import org.openphc.cce.admin.repository.UserRepository;
-import org.openphc.cce.admin.repository.UserRoleRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * The caller's own profile and sidebar. Roles are read from the database, not the token, so a role
- * change shows on the caller's next request without a new token. Read-only: no audit, no Keycloak.
+ * The caller's own profile and sidebar. Roles are read from the caller's realm role mappings in Keycloak, not
+ * the token, so a role change shows on the caller's next request without a new token. Read-only: no audit.
  */
 @Service
 public class MeService {
 
 	private final UserRepository userRepository;
-	private final UserRoleRepository userRoleRepository;
+	private final RoleCatalog roleCatalog;
 	private final KeycloakClient keycloakClient;
 	private final MenuCatalog menuCatalog;
 
-	public MeService(UserRepository userRepository, UserRoleRepository userRoleRepository,
-			KeycloakClient keycloakClient, MenuCatalog menuCatalog) {
+	public MeService(UserRepository userRepository, RoleCatalog roleCatalog, KeycloakClient keycloakClient,
+			MenuCatalog menuCatalog) {
 		this.userRepository = userRepository;
-		this.userRoleRepository = userRoleRepository;
+		this.roleCatalog = roleCatalog;
 		this.keycloakClient = keycloakClient;
 		this.menuCatalog = menuCatalog;
 	}
 
 	@Transactional(readOnly = true)
 	public MeResponse me(UUID userId) {
-		// The security filter found this user moments ago, and users are never deleted
-		User user = userRepository.findById(userId).get();
-		List<String> roles = userRoleRepository.findRoleNamesOfUser(userId);
-		return MeResponse.of(user, roles);
+		User user = findUser(userId);
+		List<String> roleNames = new ArrayList<>();
+		for (RoleResponse role : roleCatalog.heldBy(user.getKeycloakId())) {
+			roleNames.add(role.name());
+		}
+		return MeResponse.of(user, roleNames);
 	}
 
 	/**
@@ -55,14 +55,11 @@ public class MeService {
 	 */
 	@Transactional(readOnly = true)
 	public List<MenuNode> menus(UUID userId) {
-		// The menus inside the realm roles of the caller's roles; one given by two roles counts once
+		User user = findUser(userId);
+		// The menus inside the caller's roles; one given by two roles counts once
 		Set<String> givenIds = new HashSet<>();
-		for (String roleName : userRoleRepository.findRoleNamesOfUser(userId)) {
-			Optional<KeycloakRole> realmRole = keycloakClient.findRealmRoleByName(roleName);
-			// A role not in Keycloak yet (its gateway sync hasn't worked) gives no menus
-			if (realmRole.isPresent()) {
-				givenIds.addAll(keycloakClient.listCompositeClientRoleIds(realmRole.get().id()));
-			}
+		for (RoleResponse role : roleCatalog.heldBy(user.getKeycloakId())) {
+			givenIds.addAll(keycloakClient.listCompositeClientRoleIds(role.id().toString()));
 		}
 		// Every menu in sidebar order, so every list below comes out in that order
 		List<MenuSnapshot> menus = new ArrayList<>();
@@ -92,5 +89,10 @@ public class MeService {
 			}
 		}
 		return navNodes;
+	}
+
+	// The security filter found this user moments ago, and users are never deleted
+	private User findUser(UUID userId) {
+		return userRepository.findById(userId).get();
 	}
 }
