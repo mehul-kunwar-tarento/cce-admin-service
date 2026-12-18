@@ -4,8 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -24,6 +22,7 @@ import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -90,6 +89,7 @@ class UserRolesControllerTest {
 	@Autowired
 	private EntityManager entityManager;
 
+	private FakeKeycloakRoles keycloak;
 	private UUID admin;
 	private UUID alice;
 	private UUID nurse;
@@ -101,11 +101,12 @@ class UserRolesControllerTest {
 	void insertUsersAndRoles() {
 		admin = insertUser("admin", "ACTIVE");
 		alice = insertUser("alice", "ACTIVE");
-		nurse = insertRole("NURSE");
-		pharmacist = insertRole("PHARMACIST");
-		doctor = insertRole("DOCTOR");
-		giveRole(alice, nurse);
-		giveRole(alice, pharmacist);
+		keycloak = new FakeKeycloakRoles(keycloakClient);
+		nurse = keycloak.addRole("NURSE", "NURSE");
+		pharmacist = keycloak.addRole("PHARMACIST", "PHARMACIST");
+		doctor = keycloak.addRole("DOCTOR", "DOCTOR");
+		keycloak.give("kc-alice", "NURSE");
+		keycloak.give("kc-alice", "PHARMACIST");
 	}
 
 	@Test
@@ -118,10 +119,10 @@ class UserRolesControllerTest {
 		InOrder order = inOrder(keycloakClient);
 		order.verify(keycloakClient).assignRealmRoles("kc-alice", List.of("DOCTOR"));
 		order.verify(keycloakClient).removeRealmRoles("kc-alice", List.of("NURSE"));
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 
 		entityManager.flush();
-		assertThat(roleNamesOf(alice)).containsExactly("DOCTOR", "PHARMACIST");
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("DOCTOR", "PHARMACIST");
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.USER_ROLES_UPDATED, alice.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT before::text AS before, after::text AS after"
 				+ " FROM audit_log WHERE action = 'USER_ROLES_UPDATED'");
@@ -134,7 +135,7 @@ class UserRolesControllerTest {
 		putRoles(alice, body(nurse, pharmacist, doctor)).andExpect(status().isOk());
 
 		verify(keycloakClient).assignRealmRoles("kc-alice", List.of("DOCTOR"));
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 	}
 
 	@Test
@@ -142,9 +143,9 @@ class UserRolesControllerTest {
 		putRoles(alice, body(nurse)).andExpect(status().isOk());
 
 		verify(keycloakClient).removeRealmRoles("kc-alice", List.of("PHARMACIST"));
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
-		assertThat(roleNamesOf(alice)).containsExactly("NURSE");
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("NURSE");
 	}
 
 	@Test
@@ -154,7 +155,7 @@ class UserRolesControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.data.roles[*].name").value(contains("NURSE", "PHARMACIST")));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
 		assertThat(auditRows("USER_ROLES_UPDATED")).isZero();
 	}
@@ -162,7 +163,7 @@ class UserRolesControllerTest {
 	@Test
 	void inactiveUsersRolesCanBeChanged() throws Exception {
 		UUID bob = insertUser("bob", "INACTIVE");
-		giveRole(bob, nurse);
+		keycloak.give("kc-bob", "NURSE");
 
 		putRoles(bob, body(doctor))
 				.andExpect(status().isOk())
@@ -172,11 +173,27 @@ class UserRolesControllerTest {
 
 	@Test
 	void superAdminCanBeGiven() throws Exception {
-		UUID superAdmin = jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
+		UUID superAdmin = keycloak.addRole("SUPER_ADMIN", "Super Admin");
 
 		putRoles(alice, body(nurse, pharmacist, superAdmin)).andExpect(status().isOk());
 
 		verify(keycloakClient).assignRealmRoles("kc-alice", List.of("SUPER_ADMIN"));
+	}
+
+	@Test
+	void otherRealmRolesAreLeftAlone() throws Exception {
+		keycloak.addForeignRole("COLLECTOR_EVENTS_WRITE");
+		keycloak.give("kc-alice", "COLLECTOR_EVENTS_WRITE");
+
+		putRoles(alice, body(doctor))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.data.roles[*].name").value(contains("DOCTOR")));
+
+		// Only roles of ours are taken away; Keycloak's own and the gateway's stay with the user
+		verify(keycloakClient).assignRealmRoles("kc-alice", List.of("DOCTOR"));
+		verify(keycloakClient).removeRealmRoles("kc-alice", List.of("NURSE", "PHARMACIST"));
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("COLLECTOR_EVENTS_WRITE", "DOCTOR");
 	}
 
 	@Test
@@ -190,6 +207,14 @@ class UserRolesControllerTest {
 
 		expectRefused(alice, body(nurse, unknown), 400, "VALIDATION_ERROR",
 				"Unknown role id(s): " + unknown + ". Nothing was changed.");
+	}
+
+	@Test
+	void realmRoleThatIsNotOursIsRefused() throws Exception {
+		UUID foreign = keycloak.addForeignRole("COLLECTOR_EVENTS_WRITE");
+
+		expectRefused(alice, body(foreign), 400, "VALIDATION_ERROR",
+				"Unknown role id(s): " + foreign + ". Nothing was changed.");
 	}
 
 	@Test
@@ -212,9 +237,9 @@ class UserRolesControllerTest {
 				.andExpect(jsonPath("$.error.code").value(code))
 				.andExpect(jsonPath("$.error.message").value(message));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		entityManager.flush();
-		assertThat(roleNamesOf(alice)).containsExactly("NURSE", "PHARMACIST");
+		assertThat(keycloak.roleNamesOf("kc-alice")).containsExactly("NURSE", "PHARMACIST");
 		assertThat(auditRows("USER_ROLES_UPDATED")).isZero();
 	}
 
@@ -237,20 +262,6 @@ class UserRolesControllerTest {
 		return jdbc.queryForObject("INSERT INTO users (keycloak_id, username, email, first_name, last_name, status)"
 				+ " VALUES (?, ?, ?, 'A', 'B', ?) RETURNING id", UUID.class, "kc-" + username, username,
 				username + "@example.org", status);
-	}
-
-	private UUID insertRole(String name) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id", UUID.class,
-				name, name);
-	}
-
-	private void giveRole(UUID userId, UUID roleId) {
-		jdbc.update("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", userId, roleId);
-	}
-
-	private List<String> roleNamesOf(UUID userId) {
-		return jdbc.queryForList("SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
-				+ " WHERE ur.user_id = ? ORDER BY r.name", String.class, userId);
 	}
 
 	private int auditRows(String action) {

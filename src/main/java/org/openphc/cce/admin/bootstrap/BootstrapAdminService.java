@@ -14,11 +14,11 @@ import org.openphc.cce.admin.repository.UserRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-/** The database side of linking the first admin: the local user, its role and the audit row. */
+/** The database side of linking the first admin: the local user and the audit row. */
 @Service
 public class BootstrapAdminService {
 
-	/** The role the first admin must have in Keycloak and gets here; seeded by the migrations. */
+	/** The role the first admin must hold in Keycloak. */
 	static final String SUPER_ADMIN = "SUPER_ADMIN";
 
 	private final UserRepository userRepository;
@@ -34,16 +34,11 @@ public class BootstrapAdminService {
 		return userRepository.existsByUsername(username);
 	}
 
-	/** Saves the users row, its SUPER_ADMIN role and the audit row, all or nothing. Returns the new users.id. */
+	/** Saves the users row and the audit row, both or neither. Returns the new users.id. */
 	@Transactional
 	public UUID link(KeycloakUser keycloakUser) {
 		User user = userRepository.save(new User(keycloakUser.id(), keycloakUser.username(), keycloakUser.email(),
 				keycloakUser.firstName(), keycloakUser.lastName(), UserStatus.ACTIVE));
-
-		int added = userRepository.addRole(user.getId(), SUPER_ADMIN);
-		if (added != 1) {
-			throw new IllegalStateException("Role " + SUPER_ADMIN + " is missing from the roles table");
-		}
 
 		auditWriter.record(AuditAction.BOOTSTRAP_ADMIN_LINKED, "USER", user.getId().toString(), null,
 				linkedDetails(keycloakUser));

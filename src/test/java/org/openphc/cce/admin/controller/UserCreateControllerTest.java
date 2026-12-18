@@ -5,8 +5,6 @@ import static org.hamcrest.Matchers.contains;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -26,6 +24,7 @@ import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -97,14 +96,15 @@ class UserCreateControllerTest {
 
 	private static final String NEW_KEYCLOAK_ID = "9ed584e3-2781-4abe-909e-a4a8a30a0f3e";
 
+	private FakeKeycloakRoles keycloak;
 	private UUID nurse;
 
 	@BeforeEach
 	void insertAdminAndRole() {
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
-		nurse = jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES ('NURSE', 'Nurse') RETURNING id",
-				UUID.class);
+		keycloak = new FakeKeycloakRoles(keycloakClient);
+		nurse = keycloak.addRole("NURSE", "Nurse");
 	}
 
 	// ---- the body ----
@@ -164,6 +164,14 @@ class UserCreateControllerTest {
 	}
 
 	@Test
+	void realmRoleThatIsNotOursIsRefused() throws Exception {
+		UUID foreign = keycloak.addForeignRole("COLLECTOR_EVENTS_WRITE");
+
+		expectRefused(body("alice", "alice@example.org", "Alice", "Otieno", "[\"" + foreign + "\"]"), 400,
+				"VALIDATION_ERROR", "Unknown role id(s): " + foreign + ". Nothing was created.");
+	}
+
+	@Test
 	void emailTakenInAnotherCaseIsAConflict() throws Exception {
 		insertUser("bob", "Bob@Example.ORG");
 
@@ -207,7 +215,7 @@ class UserCreateControllerTest {
 		InOrder order = inOrder(keycloakClient);
 		order.verify(keycloakClient).createUser("alice", "alice@example.org", "Alice", "Otieno");
 		order.verify(keycloakClient).assignRealmRoles(NEW_KEYCLOAK_ID, List.of("NURSE"));
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 
 		entityManager.flush();
 		Map<String, Object> row = jdbc.queryForMap(
@@ -215,7 +223,7 @@ class UserCreateControllerTest {
 		assertThat(row).containsEntry("keycloak_id", NEW_KEYCLOAK_ID).containsEntry("username", "alice")
 				.containsEntry("email", "alice@example.org").containsEntry("first_name", "Alice")
 				.containsEntry("last_name", "Otieno").containsEntry("status", "ACTIVE");
-		assertThat(roleNamesOf(id)).containsExactly("NURSE");
+		assertThat(keycloak.roleNamesOf(NEW_KEYCLOAK_ID)).containsExactly("NURSE");
 
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.USER_CREATED, id);
 		String after = jdbc.queryForObject(
@@ -255,12 +263,12 @@ class UserCreateControllerTest {
 
 		verify(keycloakClient).assignRealmRoles(NEW_KEYCLOAK_ID, List.of("NURSE"));
 		entityManager.flush();
-		assertThat(roleNamesOf(jsonId(reply))).containsExactly("NURSE");
+		assertThat(keycloak.roleNamesOf(NEW_KEYCLOAK_ID)).containsExactly("NURSE");
 	}
 
 	@Test
 	void rolesAreInNameOrderEverywhere() throws Exception {
-		UUID pharmacist = insertRole("PHARMACIST");
+		UUID pharmacist = keycloak.addRole("PHARMACIST", "PHARMACIST");
 		keycloakCreatesTheAccount();
 
 		String reply = postUser(body("alice", "alice@example.org", "Alice", "Otieno",
@@ -287,7 +295,7 @@ class UserCreateControllerTest {
 		// The Keycloak calls take no password at all; these are the only ones made
 		verify(keycloakClient).createUser("alice", "alice@example.org", "Alice", "Otieno");
 		verify(keycloakClient).assignRealmRoles(NEW_KEYCLOAK_ID, List.of("NURSE"));
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		assertThat(reply).doesNotContain("Secret123!");
 		entityManager.flush();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log WHERE after::text LIKE '%Secret123!%'",
@@ -296,7 +304,7 @@ class UserCreateControllerTest {
 
 	@Test
 	void superAdminCanBeGiven() throws Exception {
-		UUID superAdmin = jdbc.queryForObject("SELECT id FROM roles WHERE name = 'SUPER_ADMIN'", UUID.class);
+		UUID superAdmin = keycloak.addRole("SUPER_ADMIN", "Super Admin");
 		keycloakCreatesTheAccount();
 
 		postUser(body("ramesh", "ramesh@example.org", "Ramesh", "Kumar", "[\"" + superAdmin + "\"]"))
@@ -330,16 +338,6 @@ class UserCreateControllerTest {
 		return JsonPath.read(reply, "$.data.id");
 	}
 
-	private List<String> roleNamesOf(String userId) {
-		return jdbc.queryForList("SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
-				+ " WHERE ur.user_id = ?::uuid ORDER BY r.name", String.class, userId);
-	}
-
-	private UUID insertRole(String name) {
-		return jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES (?, ?) RETURNING id", UUID.class,
-				name, name);
-	}
-
 	private void insertUser(String username, String email) {
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, 'ACTIVE')",
 				"kc-" + username, username, email);
@@ -354,7 +352,7 @@ class UserCreateControllerTest {
 				.andExpect(jsonPath("$.error.code").value(code))
 				.andExpect(jsonPath("$.error.message").value(message));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM users", Integer.class)).isEqualTo(usersBefore);
 	}
 

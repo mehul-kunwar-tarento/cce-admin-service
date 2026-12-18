@@ -6,8 +6,6 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -25,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -172,7 +171,7 @@ class UserUpdateFailureTest {
 				.andExpect(jsonPath("$.error.code").value("EMAIL_IN_USE"))
 				.andExpect(jsonPath("$.error.message").value("Email bob@example.org is already used by another user."));
 
-		verifyNoInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		assertThat(row(alice)).containsEntry("email", "alice@example.org");
 		assertThat(auditRows("USER_UPDATED")).isZero();
 	}
@@ -191,7 +190,7 @@ class UserUpdateFailureTest {
 
 		// Keycloak changed once and is not changed back
 		verify(keycloakClient).updateUser("kc-alice", "alice.o@example.org", "Alice", "Otieno");
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		// Our row rolled back to the old values
 		assertThat(row(alice)).containsEntry("email", "alice@example.org");
 		assertThat(auditRows("USER_UPDATED")).isZero();
@@ -217,7 +216,7 @@ class UserUpdateFailureTest {
 	/** Keycloak was asked once; the committed row is as before and there is no audit row. */
 	private void expectNothingChanged() {
 		verify(keycloakClient).updateUser("kc-alice", "alice.o@example.org", "Alice", "Otieno");
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		Map<String, Object> row = row(alice);
 		assertThat(row).containsEntry("email", "alice@example.org");
 		assertThat(((Timestamp) row.get("updated_at")).toInstant()).isEqualTo(OLD);

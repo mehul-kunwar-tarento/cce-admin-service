@@ -6,7 +6,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -27,6 +26,7 @@ import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.repository.AuditLogRepository;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -121,7 +121,7 @@ class UserStatusFailureTest {
 						.value("Status not changed. Keycloak error: Connection refused. Nothing was changed."));
 
 		verify(keycloakClient).setEnabled("kc-alice", false);
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		assertThat(statusOf(alice)).isEqualTo("ACTIVE");
 		assertThat(jdbc.queryForObject("SELECT updated_at FROM users WHERE id = ?", Timestamp.class, alice).toInstant())
 				.isEqualTo(OLD);
@@ -144,7 +144,7 @@ class UserStatusFailureTest {
 
 		// Keycloak closed once and is not opened again
 		verify(keycloakClient).setEnabled("kc-alice", false);
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 		assertThat(statusOf(alice)).isEqualTo("ACTIVE");
 		assertThat(auditRows("USER_DEACTIVATED")).isZero();
 		Map<String, Object> failure = jdbc.queryForMap("SELECT entity_id, after->>'keycloakId' AS keycloak_id,"

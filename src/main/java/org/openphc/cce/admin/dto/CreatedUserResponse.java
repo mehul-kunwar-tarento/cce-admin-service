@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
-import org.openphc.cce.admin.entity.Role;
 import org.openphc.cce.admin.entity.User;
 import org.openphc.cce.admin.entity.UserStatus;
 
@@ -12,9 +11,9 @@ import org.openphc.cce.admin.entity.UserStatus;
 public record CreatedUserResponse(UUID id, String username, String email, UserStatus status,
 		List<UserRoleItem> roles) {
 
-	public static CreatedUserResponse of(User user, List<Role> roles) {
+	public static CreatedUserResponse of(User user, List<RoleResponse> roles) {
 		List<UserRoleItem> items = new ArrayList<>();
-		for (Role role : roles) {
+		for (RoleResponse role : roles) {
 			items.add(UserRoleItem.of(role));
 		}
 		return new CreatedUserResponse(user.getId(), user.getUsername(), user.getEmail(), user.getStatus(), items);

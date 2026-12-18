@@ -3,10 +3,12 @@ package org.openphc.cce.admin.service;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import org.openphc.cce.admin.client.KeycloakClient;
@@ -65,6 +67,18 @@ public class RoleCatalog {
 			return Optional.empty();
 		}
 		return Optional.of(toRole(found.get()));
+	}
+
+	/** The roles of ours this Keycloak user holds, A to Z by name. Other realm roles of the user are left out. */
+	public List<RoleResponse> heldBy(String keycloakId) {
+		Set<String> names = new HashSet<>(keycloakClient.listRealmRoleNames(keycloakId));
+		List<RoleResponse> held = new ArrayList<>();
+		for (RoleResponse role : all()) {
+			if (names.contains(role.name())) {
+				held.add(role);
+			}
+		}
+		return held;
 	}
 
 	/** A role's fields as realm role attributes, the mark included. A role without a description has none. */

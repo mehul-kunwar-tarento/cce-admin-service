@@ -2,9 +2,9 @@ package org.openphc.cce.admin.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -19,13 +19,15 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.openphc.cce.admin.audit.AuditAction;
 import org.openphc.cce.admin.client.GatewaySyncClient;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakConflictException;
 import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.client.KeycloakRejectedException;
-import org.openphc.cce.admin.repository.UserRoleRepository;
+import org.openphc.cce.admin.repository.AuditLogRepository;
 import org.openphc.cce.admin.security.TestTokens;
+import org.openphc.cce.admin.support.FakeKeycloakRoles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -92,25 +94,24 @@ class UserCreateFailureTest {
 	@MockitoBean
 	private KeycloakClient keycloakClient;
 
-	// The real repository, made to fail on purpose in the "save fails" test
+	// The real repository, made to fail the USER_CREATED row on purpose in the "save fails" test
 	@MockitoSpyBean
-	private UserRoleRepository userRoleRepository;
+	private AuditLogRepository auditLogRepository;
 
+	private FakeKeycloakRoles keycloak;
 	private UUID nurse;
 
 	@BeforeEach
 	void insertAdminAndRole() {
 		jdbc.update("INSERT INTO users (keycloak_id, username, email, status) VALUES (?, ?, ?, ?)",
 				"kc-admin", "admin", "admin@x.com", "ACTIVE");
-		nurse = jdbc.queryForObject("INSERT INTO roles (name, display_name) VALUES ('NURSE', 'Nurse') RETURNING id",
-				UUID.class);
+		keycloak = new FakeKeycloakRoles(keycloakClient);
+		nurse = keycloak.addRole("NURSE", "Nurse");
 	}
 
 	@AfterEach
 	void removeRows() {
-		jdbc.update("DELETE FROM user_roles");
 		jdbc.update("DELETE FROM users");
-		jdbc.update("DELETE FROM roles WHERE name = 'NURSE'");
 		jdbc.update("DELETE FROM audit_log");
 	}
 
@@ -191,7 +192,8 @@ class UserCreateFailureTest {
 	@Test
 	void saveFailsAndTheAccountIsRemoved() throws Exception {
 		keycloakCreatesTheAccount();
-		doThrow(new DataIntegrityViolationException("database said no")).when(userRoleRepository).flush();
+		doThrow(new DataIntegrityViolationException("database said no")).when(auditLogRepository)
+				.save(argThat(row -> row != null && row.getAction() == AuditAction.USER_CREATED));
 
 		postAlice()
 				.andExpect(status().isBadGateway())
@@ -236,7 +238,7 @@ class UserCreateFailureTest {
 	/** Keycloak create was tried once; nothing else was asked of Keycloak. */
 	private void expectOnlyCreateCalled() {
 		verify(keycloakClient).createUser("alice", "alice@example.org", "Alice", "Otieno");
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 	}
 
 	/** Create, assign and the one undo, each once; nothing retried. */
@@ -244,13 +246,12 @@ class UserCreateFailureTest {
 		verify(keycloakClient).createUser("alice", "alice@example.org", "Alice", "Otieno");
 		verify(keycloakClient).assignRealmRoles(KEYCLOAK_ID, List.of("NURSE"));
 		verify(keycloakClient).deleteUser(KEYCLOAK_ID);
-		verifyNoMoreInteractions(keycloakClient);
+		FakeKeycloakRoles.verifyNoOtherWrites(keycloakClient);
 	}
 
-	/** No alice in users or user_roles, and no USER_CREATED row; only the admin from the set-up is left. */
+	/** No alice in users and no USER_CREATED row; only the admin from the set-up is left. */
 	private void expectNothingSaved() {
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM users WHERE username = 'alice'", Integer.class)).isZero();
-		assertThat(jdbc.queryForObject("SELECT count(*) FROM user_roles", Integer.class)).isZero();
 		assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log WHERE action = 'USER_CREATED'", Integer.class))
 				.isZero();
 	}

@@ -2,7 +2,7 @@ package org.openphc.cce.admin.bootstrap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
-import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -22,7 +22,7 @@ import org.openphc.cce.admin.audit.AuditAssert;
 import org.openphc.cce.admin.client.KeycloakClient;
 import org.openphc.cce.admin.client.KeycloakException;
 import org.openphc.cce.admin.client.KeycloakUser;
-import org.openphc.cce.admin.repository.UserRepository;
+import org.openphc.cce.admin.repository.AuditLogRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -59,9 +59,9 @@ class BootstrapAdminTest {
 	@MockitoBean
 	private KeycloakClient keycloakClient;
 
-	// The real repository, so a test can make one of its methods fail
+	// The real repository, so a test can make the audit row fail after the user row was saved
 	@MockitoSpyBean
-	private UserRepository userRepository;
+	private AuditLogRepository auditLogRepository;
 
 	@Autowired
 	private BootstrapAdminService service;
@@ -72,7 +72,6 @@ class BootstrapAdminTest {
 	@BeforeEach
 	void emptyTablesAndStartWithoutRequest() {
 		jdbc.update("DELETE FROM audit_log");
-		jdbc.update("DELETE FROM user_roles");
 		jdbc.update("DELETE FROM users");
 		// The test framework puts an empty request on the thread; at a real startup there is none
 		RequestContextHolder.resetRequestAttributes();
@@ -97,7 +96,6 @@ class BootstrapAdminTest {
 
 		verifyNoInteractions(keycloakClient);
 		assertThat(count("users")).isEqualTo(1);
-		assertThat(count("user_roles")).isZero();
 		assertThat(count("audit_log")).isZero();
 	}
 
@@ -157,7 +155,7 @@ class BootstrapAdminTest {
 	// ---- linked ----
 
 	@Test
-	void linkedUserGetsThreeRows(CapturedOutput output) {
+	void linkedUserGetsTwoRows(CapturedOutput output) {
 		keycloakHasSuperadmin();
 
 		runWith("superadmin");
@@ -170,10 +168,6 @@ class BootstrapAdminTest {
 		assertThat(user.get("last_name")).isEqualTo("Admin");
 		assertThat(user.get("status")).isEqualTo("ACTIVE");
 		UUID userId = (UUID) user.get("id");
-
-		String roleName = jdbc.queryForObject("SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
-				+ " WHERE ur.user_id = ?", String.class, userId);
-		assertThat(roleName).isEqualTo("SUPER_ADMIN");
 
 		AuditAssert.exactlyOneRow(jdbc, AuditAction.BOOTSTRAP_ADMIN_LINKED, userId.toString());
 		Map<String, Object> audit = jdbc.queryForMap("SELECT actor_id, actor_username, entity_type, before,"
@@ -190,10 +184,10 @@ class BootstrapAdminTest {
 	}
 
 	@Test
-	void failedRoleInsertLeavesNoRows(CapturedOutput output) {
+	void failedAuditRowLeavesNoRows(CapturedOutput output) {
 		keycloakHasSuperadmin();
-		doThrow(new DataAccessResourceFailureException("insert failed")).when(userRepository).addRole(any(),
-				any());
+		doThrow(new DataAccessResourceFailureException("insert failed")).when(auditLogRepository)
+				.save(argThat(row -> row != null && row.getAction() == AuditAction.BOOTSTRAP_ADMIN_LINKED));
 
 		assertThatCode(() -> runWith("superadmin")).doesNotThrowAnyException();
 
@@ -239,7 +233,6 @@ class BootstrapAdminTest {
 
 	private void assertNothingWritten() {
 		assertThat(count("users")).isZero();
-		assertThat(count("user_roles")).isZero();
 		assertThat(count("audit_log")).isZero();
 	}
 
