@@ -59,7 +59,7 @@ class MigrationOverGatewayTableTest {
 	@Test
 	void migrationSucceedsOverTheExistingTable() {
 		assertThat(firstMigration.success).isTrue();
-		assertThat(firstMigration.migrationsExecuted).isEqualTo(2);
+		assertThat(firstMigration.migrationsExecuted).isEqualTo(3);
 	}
 
 	@Test
@@ -75,6 +75,13 @@ class MigrationOverGatewayTableTest {
 	}
 
 	@Test
+	void permissionSyncRowIsAddedOnceAfterOurRows() {
+		List<Long> ids = jdbc.queryForList(
+				"SELECT id FROM api_permissions WHERE permission_name = 'permission-sync' ORDER BY id", Long.class);
+		assertThat(ids).containsExactly(21L);
+	}
+
+	@Test
 	void runningAgainAddsNothing() {
 		Map<String, Integer> countsBefore = rowCounts();
 
@@ -87,11 +94,14 @@ class MigrationOverGatewayTableTest {
 
 	// ---- helpers ----
 
-	/** Rows that aren't ours, as "id|permission_name|http_method|uri_pattern|description|resource_category|created_at". */
+	/**
+	 * Rows that aren't ours (ours: SUPER_ADMIN from V2, permission-sync from V3), as
+	 * "id|permission_name|http_method|uri_pattern|description|resource_category|created_at".
+	 */
 	private static List<String> gatewayRows() {
 		List<Map<String, Object>> rows = jdbc.queryForList(
 				"SELECT id, permission_name, http_method, uri_pattern, description, resource_category, created_at"
-						+ " FROM api_permissions WHERE permission_name <> 'SUPER_ADMIN' ORDER BY id");
+						+ " FROM api_permissions WHERE permission_name NOT IN ('SUPER_ADMIN', 'permission-sync') ORDER BY id");
 		List<String> lines = new ArrayList<>();
 		for (Map<String, Object> row : rows) {
 			String line = row.get("id") + "|" + row.get("permission_name") + "|" + row.get("http_method")
