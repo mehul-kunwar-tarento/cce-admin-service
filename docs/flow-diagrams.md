@@ -150,7 +150,14 @@ sequenceDiagram
     participant Log as Logger
 
     Svc->>GS: sync(roleId)
-    GS->>GW: POST /api/permissions/sync-to-keycloak<br/>(no auth header, 10s timeout)
+    GS->>KC: POST /realms/cce/protocol/openid-connect/token<br/>(client credentials, fresh every time)
+    alt no token (refused, down, silent)
+        GS->>Log: WARN role id, URL, status=none, error=no token: reason
+        GS-->>Svc: GatewaySyncException("Could not get a token for the gateway from Keycloak: reason.")
+    end
+    KC-->>GS: access token (aud has the gateway's audience, realm role permission-sync)
+    GS->>GW: POST /api/permissions/sync-to-keycloak<br/>(Bearer service token, 10s timeout)
+    Note over GW: PermissionSyncAuthFilter: bad token → 401, no permission-sync → 403,<br/>sync switched off → 404
 
     alt 200 + success:true
         GW->>GW: reload all api_permissions rows

@@ -199,7 +199,8 @@ changing this file, reset (`docker compose down -v`) for the change to take effe
 | Item | Purpose |
 |---|---|
 | Realm role `SUPER_ADMIN` | Role of the first admin (SPEC D5) |
-| Client `cce-admin-service` | Confidential client with a service account. The service uses it to call the Keycloak Admin API. Secret from `.env`. Roles (in `realm-management`, realm `cce` only): `view-users`, `query-users`, `manage-users` (users), `view-realm`, `manage-realm` (realm roles), `view-clients`, `manage-clients` (the menu roles on this client) |
+| Realm role `permission-sync` | Lets this service call the gateway's sync (`PermissionSyncAuthFilter` asks for it). Held by our service account. The sync deletes realm roles that have no `api_permissions` row, so `V3__permission_sync_row.sql` gives it one (`POST /api/permissions/sync-to-keycloak`); it opens nothing, because the gateway checks rows only on its routes (SPEC D16) |
+| Client `cce-admin-service` | Confidential client with a service account. The service uses it to call the Keycloak Admin API. Secret from `.env`. Roles (in `realm-management`, realm `cce` only): `view-users`, `query-users`, `manage-users` (users), `view-realm`, `manage-realm` (realm roles), `view-clients`, `manage-clients` (the menu roles on this client). Also the realm role `permission-sync`, and an audience mapper that adds `account` (the local gateway's `JWT_AUDIENCE`) to its tokens: without it they carry only `realm-management` and the gateway refuses them (401) |
 | User profile (`components` → `UserProfileProvider`) | Keycloak's 4 default fields unchanged, plus `cceAdmin` (`true`), `status` (`ACTIVE` / `INACTIVE` / `LOCKED`), `facilityScope`, `lastLoginAt`. Ours are seen and edited by admins only, so a user can't change their own status in the account page. Keycloak 26 drops attributes the profile doesn't declare. Stored as one escaped JSON string under `kc.user.profile.config` (Keycloak's format); to edit it, change it in the admin console (Realm settings → User profile → JSON editor) and paste it back as a string |
 | Client `cce-admin-local` | Public client for test tokens. Browser login only, redirect `http://localhost:9999/callback`. Adds `cce-admin-service` to the token's `aud`. Local only |
 | Client `cce-admin-ui` | Public client for the admin console (`cce-admin-ui`) in the browser: Authorization Code + PKCE (S256), redirect and post-logout `http://localhost:3002/*`, web origin `http://localhost:3002`, no password grant. Adds `cce-admin-service` to the token's `aud`. Local only |
@@ -215,6 +216,19 @@ the realm file into the running realm and keeps every user and role. Safe to run
 
 The realm file holds no people and no secrets: `superadmin` comes from the script below, and the
 client secret is read from `.env` (`${KEYCLOAK_CLIENT_SECRET}`) during import.
+
+### On servers
+
+This service calls the gateway's sync with its own token (SPEC D16). Wherever it runs behind the
+gateway, the server needs (none of it is in this repo; deploy-scripts doesn't hold this service yet):
+
+| # | What | Why |
+|---|---|---|
+| a | Gateway `PERMISSION_SYNC_ENABLED=true` (deploy-scripts sets `false` today) | Without it the sync endpoint doesn't exist: every role change → 502 "has no sync endpoint", and the gateway reloads its rules only on restart |
+| b | The gateway's own Keycloak service-account client for the sync (`KEYCLOAK_ADMIN_CLIENT_ID` / `KEYCLOAK_ADMIN_CLIENT_SECRET`) | Servers removed the gateway's admin user; the sync's Keycloak step needs a login |
+| c | Our service account holds the sync role where the gateway reads roles: there a **client role** `permission-sync` of `gateway-service` (`JWT_ROLES_CLAIM_PATH=resource_access.gateway-service.roles`) | Otherwise 403 "lacks the gateway's sync role". The sync never deletes client roles, so no keep-alive row is needed there |
+| d | Our token's `aud` contains `gateway-service` (the `gateway-audience` scope on client `cce-admin-service`) | The gateway checks `aud` against its `JWT_AUDIENCE`: otherwise 401 |
+| e | `KEYCLOAK_BASE_URL` = the public Keycloak URL (`https://<INGRESS_HOST>/auth`), with the gateway's hostAlias (`INGRESS_HOST` → Traefik) on this service's pod | Keycloak there writes `iss` from the URL it was asked at, and the gateway wants the public issuer: otherwise 401. `JWT_ISSUER` needs the hostAlias anyway |
 
 ### Test user `superadmin`
 
@@ -329,6 +343,7 @@ and waits until `/actuator/health` answers. Stop it by its port: `ss -ltnp 'spor
 | `DATABASE_URL`, `DATABASE_USERNAME`, `DATABASE_PASSWORD` | `r2dbc:postgresql://localhost:5434/admin_service`, user and password from `.env` |
 | `KEYCLOAK_SERVER_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_TARGET_REALM` | `http://localhost:8180`, `master`, `cce` |
 | `KEYCLOAK_ADMIN_USERNAME`, `KEYCLOAK_ADMIN_PASSWORD` | `KEYCLOAK_ADMIN_USER` / `KEYCLOAK_ADMIN_PASSWORD` from `.env` |
+| `PERMISSION_SYNC_ENABLED`, `PERMISSION_SYNC_REQUIRED_ROLE` | `true`, `permission-sync` (the sync endpoint is off by default; our service account holds the role) |
 | `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_ROLES_CLAIM_PATH` | `http://localhost:8180/realms/cce`, `account`, `realm_access.roles` |
 | `ADMIN_SERVICE_URI` | `http://localhost:8085` |
 | `ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:3002` (the admin console's address must be listed, or its POST / PUT / DELETE get an empty 403) |
@@ -342,6 +357,9 @@ What to know about it:
 - **Every sync deletes the realm roles of realm `cce` that have no `api_permissions` row** (except
   `default-roles-*`, `offline_*`, `uma_*`). Don't create realm roles by hand while using it; before
   its first sync, compare the realm roles with `SELECT DISTINCT permission_name FROM api_permissions`.
+  `permission-sync` survives through its `V3` row.
+- Its sync endpoint (`/api/permissions/**`) wants a Bearer token with the role `permission-sync`. This
+  service sends its own, fetched fresh from Keycloak for every sync (`ServiceTokenClient`).
 - Its own answers differ from ours: see api-reference §5.6.
 - The stand-in answers `/actuator/health` with 404, the real one with 200: that is how the
   end-to-end scenarios tell them apart (§13).
@@ -423,24 +441,10 @@ SPRING_PROFILES_ACTIVE=local ./gradlew bootRun        # 2. the service (own term
 | `S3RoleSetupE2E` | Create and set up a role | realm role straight away, marked `cceAdmin=true`, id = the role's id; its 2 menus as composites; permissions; the role's user gets 200 on `GET /users`, the **gateway's** 403 on `POST /roles` and on `GET /users/{id}` |
 | `S4ChangeUserRolesE2E` | Change a user's roles | `[A, B]` → `[B, C]`: Keycloak = `[B, C]`; 1 `USER_ROLES_UPDATED` |
 | `S5DeactivateUserE2E` | Deactivate a user | Keycloak disabled; INACTIVE, realm role kept in Keycloak; old token → **our** 403; new login refused by Keycloak |
-| `S6SyncFailureE2E` | Sync fails, then Re-sync | **Stops the gateway**, saves straight on :8085 → 502: realm role made and marked, default row and later rows kept; starts it; `/sync` → 204 and the gateway writes the realm role's description. Always leaves the gateway running |
+| `S6SyncFailureE2E` | Sync fails, then Re-sync | **Stops the gateway**, saves straight on :8085 → 502: realm role made and marked, default row and later rows kept; starts it; `/sync` → 204 and the gateway writes the realm role's description; a second `/sync` → 204 and `permission-sync` is still held by our service account. Always leaves the gateway running |
 | `ApiDocsE2E` | B-06 | `/v3/api-docs` lists exactly the PRD's 24 endpoints |
 
-Each class first checks that the **real** gateway is on :8095 (not the stand-in).
-
-**Gateway version (2026-12-18).** gateway-service `main` now requires a Bearer token with the role
-`permission-sync` on `/api/permissions/**` (`PermissionSyncAuthFilter`). This service sends no token
-on the sync call yet (a separate task), so against today's `main` every role create, permission save,
-delete and `/sync` gets 502 (gateway log: `Permission sync call rejected`). Until then, run the
-scenarios against the gateway the service was built with, commit `dbf75dd`, from a worktree, and
-give the same `GATEWAY_DIR` to the e2e run (S6 restarts the gateway with `start-gateway.sh`):
-
-```bash
-OLD_GATEWAY=/path/outside/this/repo/gateway-service-dbf75dd   # any folder you like
-git -C ../gateway-service worktree add --detach "$OLD_GATEWAY" dbf75dd
-GATEWAY_DIR="$OLD_GATEWAY" ./local/start-gateway.sh
-GATEWAY_DIR="$OLD_GATEWAY" ./gradlew e2e
-``` Users made by
+Each class first checks that the **real** gateway is on :8095 (not the stand-in). Users made by
 `POST /users` get a password through Keycloak's Admin API and log in browser-style, so their
 tokens have `auth_time` like real ones.
 
@@ -460,7 +464,10 @@ tokens have `auth_time` like real ones.
 | Creating or deleting a role, or saving permissions, returns 502 `Gateway not reachable at http://localhost:8095` | No gateway on 8095. The DB change is saved. Start the stand-in (§10.1) or the real gateway (§10.2); then, for a role that exists, call `POST /admin/v1/roles/{id}/sync` (S11) |
 | `/menus` empty, or `menus seeded` missing from the startup log | Keycloak was down at startup (look for `Default menus not seeded`): start it, then restart the service. Or Keycloak still has the realm from before S14: its service account can't create roles. Reset as for a changed realm file (above) |
 | `/menus`, `/roles/{id}/menus` or `/me/menus` return 502 `Keycloak error: …` | Keycloak can't be reached, or (`HTTP 403` in the reason) the realm predates S14's service-account roles: reset it |
-| Every role create, permission save, delete or `/sync` returns 502 and the gateway log says `Permission sync call rejected: no valid Bearer token` | The gateway is today's `main`, which needs a token on its sync endpoint. Use the older gateway (§13, "Gateway version") |
+| Role change returns 502 `… Gateway did not accept this service's token (HTTP 401) …` | The gateway's log says why (`Error validating token`): our token's `aud` lacks the gateway's `JWT_AUDIENCE`, its `iss` isn't the gateway's `JWT_ISSUER`, or the gateway can't reach Keycloak's keys. Locally: Keycloak still has the realm from before S16a (no audience mapper): reset it as for a changed realm file |
+| Role change returns 502 `… lacks the gateway's sync role (HTTP 403) …` | Our service account doesn't hold the role in `PERMISSION_SYNC_REQUIRED_ROLE` (`permission-sync`). Locally: the realm predates S16a (reset it), or the role was deleted by hand: the next sync re-creates the role from its `V3` row but not the assignment; give it back to `service-account-cce-admin-service` in the admin console |
+| Role change returns 502 `… has no sync endpoint (HTTP 404) …` | The gateway runs without `PERMISSION_SYNC_ENABLED=true` (`local/gateway.env.example` sets it; restart the gateway after changing it) |
+| Role change returns 502 `… Could not get a token for the gateway from Keycloak: …` | Keycloak is down, or `KEYCLOAK_CLIENT_SECRET` doesn't match the client's secret. Nothing was sent to the gateway |
 | Reset password returns 502 locally | Mailpit is not running (`docker compose up -d`), or this Keycloak predates the mail settings: run `./local/setup-admin-ui.sh`. The email itself is at <http://localhost:8025> |
 | Every call gets 401 `Missing or invalid token.` | No token, an expired one, one from another realm (`iss`), or one not meant for this service (`aud` without `cce-admin-service`). Get a fresh one with `get-token.sh`; the reason is in the DEBUG log of `JsonAuthEntryPoint` |
 | `start-gateway.sh`: `something already listens on :8095` | The stand-in or a gateway is running. `ss -ltnp 'sport = :8095'` → `kill <pid>`, then start again |

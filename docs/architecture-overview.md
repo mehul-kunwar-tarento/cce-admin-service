@@ -240,8 +240,12 @@ org/openphc/cce/admin/
 │   ├── KeycloakUser.java                          #   id, username, email, firstName, lastName (S2a); enabled, createdTimestamp, attributes (S14)
 │   ├── KeycloakRole.java                          #   id, name, attributes (one value each) of a realm or client role (S14)
 │   ├── GatewaySyncClient.java                     #   Interface: sync(roleId) (S6a)
-│   ├── HttpGatewaySyncClient.java                 #   RestClient on Java's HttpClient, no auth header, 10s connect / answer, never resent (S6a)
-│   └── GatewaySyncException.java                  #   Reason text; callers add their opening; uncaught → 502 KEYCLOAK_SYNC_FAILED (S6a)
+│   ├── HttpGatewaySyncClient.java                 #   RestClient on Java's HttpClient, 10s connect / answer, never resent (S6a);
+│   │                                              #   sends a fresh service token, names 401 / 403 / 404 and no-token failures (S16a)
+│   ├── GatewaySyncException.java                  #   Reason text; callers add their opening; uncaught → 502 KEYCLOAK_SYNC_FAILED (S6a)
+│   ├── ServiceTokenClient.java                    #   This service's own token from Keycloak (client credentials), fresh on every call, 10s (S16a)
+│   ├── ServiceTokenException.java                 #   Keycloak gave no token; message = the reason (S16a)
+│   └── HttpFailures.java                          #   hasCause / isTimeout for calls that got no answer (S16a)
 │
 ├── bootstrap/                                     # First admin (D5), default menus (S15), SUPER_ADMIN mark (S16)
 │   ├── BootstrapAdminRunner.java                  #   ApplicationRunner: lowercased username, Keycloak lookup, ERROR + keep running on any failure (S2a)
@@ -308,7 +312,8 @@ src/main/resources/
 ├── application-local.yml                          # Every localhost default; used only with SPRING_PROFILES_ACTIVE=local (S1)
 └── db/migration/
     ├── V1__schema.sql                             # pgcrypto + 7 tables; api_permissions IF NOT EXISTS (S2)
-    └── V2__seed.sql                               # 12 menus, SUPER_ADMIN role, its 5 /admin/v1/** rows (S2)
+    ├── V2__seed.sql                               # 12 menus, SUPER_ADMIN role, its 5 /admin/v1/** rows (S2)
+    └── V3__permission_sync_row.sql                # permission-sync row: keeps that realm role alive through the gateway sync (S16a)
 ```
 
 ### Test Resources
@@ -335,7 +340,9 @@ src/test/
     ├── security/ActiveUserCheckTest.java          # 403 cases, CurrentUser, last_login_at on real Postgres (S3)
     ├── security/ActiveUserEdgeCasesTest.java      # Client-roles path; DB failure → 500; failed login update → 200 (S3)
     ├── security/RolesClaimReaderTest.java, LastLoginRecorderTest.java  # Unit tests (S3)
-    ├── client/HttpGatewaySyncClientTest.java      # WireMock as the fake gateway: every reply, timeout, no auth, one request, WARN (S6a)
+    ├── client/HttpGatewaySyncClientTest.java      # WireMock as the fake gateway and Keycloak: every reply, timeout, Bearer token, 401/403/404, no token, one request, WARN (S6a, S16a)
+    ├── client/ServiceTokenClientTest.java         # WireMock as Keycloak's token URL: token, form, fresh per call, 401 / other / no token, refused, timeout (S16a)
+    ├── client/ServiceTokenClientKeycloakTest.java # Real Keycloak + realm file: aud has account, realm_access has permission-sync; wrong secret (S16a)
     ├── client/KeycloakAdminClientUsersTest.java   # WireMock as Keycloak: create 201/409/400/500, assign from available roles, delete (S8)
     ├── dto/CreateUserRequestTest.java             # Trim + lowercase, limits, roleIds rules, password ignored (S8)
     ├── controller/UserCreateControllerTest.java   # 400 / 409 before Keycloak; happy path, order, audit, roles A–Z (S8)
@@ -394,7 +401,8 @@ Full contract: [API Reference](api-reference.md).
 |-----------|----------|----------|---------|----------|
 | **OUT** | HTTPS/HTTP | Keycloak Admin API `{KEYCLOAK_BASE_URL}/admin/realms/{realm}/users…` | User accounts, realm-role mappings, enabled flag, execute-actions email. Token via `client_credentials` for client `cce-admin-service`. 10s timeout | S2a, S8–S10 |
 | **OUT** | HTTPS/HTTP | Keycloak JWKS `{JWT_ISSUER}/protocol/openid-connect/certs` | Public keys to verify tokens | S3 |
-| **OUT** | HTTP POST | `{GATEWAY_BASE_URL}/api/permissions/sync-to-keycloak` | **No auth header** (the endpoint has none). 10s timeout, never retried | S6a |
+| **OUT** | HTTPS/HTTP POST | Keycloak token URL `{KEYCLOAK_BASE_URL}/realms/{realm}/protocol/openid-connect/token` | `client_credentials` of client `cce-admin-service`, fresh before every gateway sync (no cache). 10s timeout | S16a |
+| **OUT** | HTTP POST | `{GATEWAY_BASE_URL}/api/permissions/sync-to-keycloak` | `Authorization: Bearer <service token>`; the gateway wants role `permission-sync` in it (D16). 10s timeout, never retried | S6a, S16a |
 
 ### 8.3 Shared data
 

@@ -1052,10 +1052,14 @@ The message always says what **was** saved, so the caller knows what to retry.
 | Gateway reply | `<cause>` |
 |---------------|-----------|
 | 206 + `failedRoles` | `Gateway reloaded its rules, but Keycloak role sync failed for: A, B.` |
+| 401 | `Gateway did not accept this service's token (HTTP 401); see the gateway log.` |
+| 403 | `Gateway refused the sync: this service's account lacks the gateway's sync role (HTTP 403).` |
+| 404 | `Gateway has no sync endpoint (HTTP 404); permission sync may be off on the gateway.` |
 | 500 (or other status) + `message` | `Gateway sync error: <gateway message>.` |
 | Other status, no message | `Gateway sync error: HTTP <status>.` |
 | Connection refused | `Gateway not reachable at <url>.` |
 | No reply in 10s | `Gateway did not answer within 10s.` |
+| No token from Keycloak (gateway not called) | `Could not get a token for the gateway from Keycloak: <reason>.` (§6.1) |
 
 | Endpoint | `message` |
 |----------|-----------|
@@ -1133,7 +1137,9 @@ The gateway's other own answers, before a call reaches this service:
 POST {GATEWAY_BASE_URL}/api/permissions/sync-to-keycloak
 ```
 
-- **No `Authorization` header** — the gateway's endpoint has no auth (D3).
+- **`Authorization: Bearer <service token>`** (D16): this service's own `client_credentials` token,
+  fetched fresh from Keycloak for every sync. The gateway needs `PERMISSION_SYNC_ENABLED=true` and
+  the role `permission-sync` in the token.
 - 10s to connect and 10s to answer; called **once**, never retried (Java's own HTTP client, which never
   resends a POST by itself).
 - Global: the gateway reads all `api_permissions` rows, reloads its rules, then creates realm roles
@@ -1144,10 +1150,14 @@ POST {GATEWAY_BASE_URL}/api/permissions/sync-to-keycloak
 |---------------|--------|
 | 200 + `success: true` | Success, no log |
 | 206 + `failedRoles` | `Gateway reloaded its rules, but Keycloak role sync failed for: A, B.` (rules already reloaded) |
+| 401 (token refused: `aud`, `iss`, expired, or the gateway can't reach Keycloak's keys) | `Gateway did not accept this service's token (HTTP 401); see the gateway log.` |
+| 403 (token without the gateway's sync role) | `Gateway refused the sync: this service's account lacks the gateway's sync role (HTTP 403).` |
+| 404 (the gateway's sync is switched off) | `Gateway has no sync endpoint (HTTP 404); permission sync may be off on the gateway.` |
 | Any other reply with a `message` (e.g. 500, or 200 + `success: false`) | `Gateway sync error: <message>.` |
-| Any other reply without one (e.g. 404, a 200 that is not JSON) | `Gateway sync error: HTTP <status>.` |
+| Any other reply without one (e.g. a 200 that is not JSON) | `Gateway sync error: HTTP <status>.` |
 | Connection refused | `Gateway not reachable at <GATEWAY_BASE_URL>.` |
 | No reply in 10s | `Gateway did not answer within 10s.` |
+| No token from Keycloak (gateway not called) | `Could not get a token for the gateway from Keycloak: <reason>.`, reason one of `Keycloak not reachable at <url>`, `Keycloak did not answer within 10s`, `Keycloak refused this service's client id or secret (HTTP 401)`, `HTTP <status>`, `HTTP 200 without an access token` |
 
 Today's gateway sends 200 only with `success: true` (otherwise 206 or 500); a 200 that is not JSON
 means something else answered, e.g. a wrong `GATEWAY_BASE_URL`.
@@ -1159,6 +1169,7 @@ caller's own opening:
 Gateway sync failed for role <id>: POST <url> → status=206, body=<full body>
 Gateway sync failed for role <id>: POST <url> → status=none, body=none, error=could not connect
 Gateway sync failed for role <id>: POST <url> → status=none, body=none, error=no answer within 10s
+Gateway sync failed for role <id>: POST <url> → status=none, body=none, error=no token: <reason>
 ```
 
 A `GatewaySyncException` that a caller does not turn into its own message still becomes 502
