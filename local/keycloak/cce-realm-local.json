@@ -15,6 +15,10 @@
       {
         "name": "SUPER_ADMIN",
         "description": "Full access to the admin API (/admin/v1/**). System role, see SPEC D5."
+      },
+      {
+        "name": "permission-sync",
+        "description": "Lets cce-admin-service call the gateway's permission sync. Kept alive by its api_permissions row, see V3."
       }
     ]
   },
@@ -31,7 +35,20 @@
       "serviceAccountsEnabled": true,
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
-      "directAccessGrantsEnabled": false
+      "directAccessGrantsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "audience for the gateway",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "account",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
     },
     {
       "clientId": "cce-admin-local",
@@ -107,6 +124,7 @@
       "username": "service-account-cce-admin-service",
       "enabled": true,
       "serviceAccountClientId": "cce-admin-service",
+      "realmRoles": ["permission-sync"],
       "clientRoles": {
         "realm-management": [
           "view-users", "query-users", "manage-users",

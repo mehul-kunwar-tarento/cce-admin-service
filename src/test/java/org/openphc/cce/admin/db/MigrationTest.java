@@ -145,6 +145,26 @@ class MigrationTest {
 	}
 
 	@Test
+	void flywayAppliedVersion3() {
+		Boolean success = jdbc.queryForObject(
+				"SELECT success FROM flyway_schema_history_admin WHERE version = '3'", Boolean.class);
+		assertThat(success).isTrue();
+	}
+
+	@Test
+	void permissionSyncRowIsSeeded() {
+		List<Map<String, Object>> rows = jdbc.queryForList(
+				"SELECT http_method, uri_pattern, description, resource_category FROM api_permissions"
+						+ " WHERE permission_name = 'permission-sync'");
+		assertThat(rows).hasSize(1);
+		assertThat(rows.get(0).get("http_method")).isEqualTo("POST");
+		assertThat(rows.get(0).get("uri_pattern")).isEqualTo("/api/permissions/sync-to-keycloak");
+		assertThat(rows.get(0).get("description")).isEqualTo(
+				"Lets cce-admin-service run the gateway's permission sync; keeps this realm role alive through the sync");
+		assertThat(rows.get(0).get("resource_category")).isEqualTo("Gateway");
+	}
+
+	@Test
 	void tablesFilledLaterAreEmpty() {
 		String[] tables = { "users", "user_roles", "role_menus", "audit_log" };
 		for (String table : tables) {

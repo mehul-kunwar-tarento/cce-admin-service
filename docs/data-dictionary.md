@@ -149,6 +149,11 @@ seed (D2 notes). Duplicates are prevented by the service (S11 rule b).
 Every role always has at least one row: a `GET` row that matches `/admin/v1/me/menus` (D6). A new role
 gets `GET /admin/v1/me/**`, which also covers `/admin/v1/me` (D4, S12).
 
+`V3` adds one row that isn't a role of ours: `permission-sync POST /api/permissions/sync-to-keycloak`
+(category `Gateway`). The gateway's sync deletes realm roles without rows, and this service needs the
+realm role `permission-sync` to call the sync; the row keeps it. It opens nothing: the gateway checks
+rows only on its routes, and `/api/permissions` is its own endpoint (D16).
+
 New environment: run the gateway seed before this service starts for the first time. The seed
 inserts fixed ids 1–15 and skips ids already taken, so after our V2 it would silently drop its own
 first 5 rows (SPEC D2).

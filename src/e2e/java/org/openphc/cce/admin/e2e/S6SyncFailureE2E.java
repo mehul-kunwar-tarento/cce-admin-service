@@ -120,4 +120,16 @@ class S6SyncFailureE2E {
 				.startsWith("Allows")
 				.contains("/admin/v1/users");
 	}
+
+	/** Syncs keep working: the gateway's sync must not delete the role this service needs to call it. */
+	@Test
+	@Order(6)
+	void syncRoleSurvivesTheSync() {
+		Reply again = Api.gateway().post("/admin/v1/roles/" + roleId + "/sync", adminToken, null);
+		assertThat(again.status()).as("second POST /roles/{id}/sync").isEqualTo(204);
+
+		assertThat(keycloak.realmRoleExists("permission-sync")).as("realm role permission-sync").isTrue();
+		String serviceAccount = keycloak.userId("service-account-cce-admin-service");
+		assertThat(keycloak.realmRolesOf(serviceAccount)).as("roles of our service account").contains("permission-sync");
+	}
 }
