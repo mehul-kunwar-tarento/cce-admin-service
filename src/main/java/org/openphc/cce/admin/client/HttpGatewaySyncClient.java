@@ -2,9 +2,7 @@ package org.openphc.cce.admin.client;
 
 import java.io.IOException;
 import java.net.ConnectException;
-import java.net.SocketTimeoutException;
 import java.net.http.HttpClient;
-import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -26,8 +24,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
- * GatewaySyncClient over HTTP. Only a 200 with "success": true counts as done; every other reply, and no reply
- * at all, becomes a GatewaySyncException with a reason and one WARN line with the details.
+ * GatewaySyncClient over HTTP, sending this service's own token. Only a 200 with "success": true counts as done;
+ * every other reply, no reply at all, and no token, becomes a GatewaySyncException with a reason and one WARN line
+ * with the details.
  */
 @Component
 public class HttpGatewaySyncClient implements GatewaySyncClient {
@@ -43,35 +42,49 @@ public class HttpGatewaySyncClient implements GatewaySyncClient {
 	private final String url;
 	private final Duration timeout;
 	private final ObjectMapper objectMapper;
+	private final ServiceTokenClient serviceTokenClient;
 	private final RestClient restClient;
 
 	// Two constructors, so Spring is told which one to use
 	@Autowired
-	public HttpGatewaySyncClient(GatewayProperties properties, ObjectMapper objectMapper) {
-		this(properties, objectMapper, TIMEOUT);
+	public HttpGatewaySyncClient(GatewayProperties properties, ObjectMapper objectMapper,
+			ServiceTokenClient serviceTokenClient) {
+		this(properties, objectMapper, serviceTokenClient, TIMEOUT);
 	}
 
 	/** Tests pass a shorter timeout. */
-	HttpGatewaySyncClient(GatewayProperties properties, ObjectMapper objectMapper, Duration timeout) {
+	HttpGatewaySyncClient(GatewayProperties properties, ObjectMapper objectMapper, ServiceTokenClient serviceTokenClient,
+			Duration timeout) {
 		this.baseUrl = properties.baseUrl();
 		this.url = baseUrl + SYNC_PATH;
 		this.timeout = timeout;
 		this.objectMapper = objectMapper;
+		this.serviceTokenClient = serviceTokenClient;
 
 		// Java's own HTTP client: unlike the older HttpURLConnection, it never resends a POST by itself
 		HttpClient httpClient = HttpClient.newBuilder().connectTimeout(timeout).build();
 		JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
 		requestFactory.setReadTimeout(timeout);
-		// No Authorization header: the gateway's sync endpoint has no auth
 		this.restClient = RestClient.builder().requestFactory(requestFactory).build();
 	}
 
 	@Override
 	public void sync(UUID roleId) {
+		// The gateway lets only callers whose token has its sync role use this endpoint
+		String token;
+		try {
+			token = serviceTokenClient.fetchToken();
+		} catch (ServiceTokenException e) {
+			log.warn("Gateway sync failed for role {}: POST {} → status=none, body=none, error=no token: {}", roleId, url,
+					e.getMessage());
+			throw new GatewaySyncException("Could not get a token for the gateway from Keycloak: " + e.getMessage() + ".");
+		}
+
 		Reply reply;
 		try {
 			// exchange hands over any status (206, 500, …) without throwing, so this class decides what it means
-			reply = restClient.post().uri(url).exchange((request, response) -> readReply(response));
+			reply = restClient.post().uri(url).header("Authorization", "Bearer " + token)
+					.exchange((request, response) -> readReply(response));
 		} catch (ResourceAccessException e) {
 			log.warn("Gateway sync failed for role {}: POST {} → status=none, body=none, error={}", roleId, url,
 					noAnswerError(e));
@@ -127,6 +140,16 @@ public class HttpGatewaySyncClient implements GatewaySyncClient {
 						+ ".";
 			}
 		}
+		// The gateway's own answers on this endpoint carry no message, so each gets a text that says what to check
+		if (status == 401) {
+			return "Gateway did not accept this service's token (HTTP 401); see the gateway log.";
+		}
+		if (status == 403) {
+			return "Gateway refused the sync: this service's account lacks the gateway's sync role (HTTP 403).";
+		}
+		if (status == 404) {
+			return "Gateway has no sync endpoint (HTTP 404); permission sync may be off on the gateway.";
+		}
 		String message = gatewayMessage(json);
 		if (message == null) {
 			return "Gateway sync error: HTTP " + status + ".";
@@ -168,7 +191,7 @@ public class HttpGatewaySyncClient implements GatewaySyncClient {
 	}
 
 	private String noAnswerReason(ResourceAccessException e) {
-		if (isTimeout(e)) {
+		if (HttpFailures.isTimeout(e)) {
 			return "Gateway did not answer within " + timeout.toSeconds() + "s.";
 		}
 		return "Gateway not reachable at " + baseUrl + ".";
@@ -179,31 +202,13 @@ public class HttpGatewaySyncClient implements GatewaySyncClient {
 	 * connection as a ConnectException without a message.
 	 */
 	private String noAnswerError(ResourceAccessException e) {
-		if (isTimeout(e)) {
+		if (HttpFailures.isTimeout(e)) {
 			return "no answer within " + timeout.toSeconds() + "s";
 		}
-		if (hasCause(e, ConnectException.class)) {
+		if (HttpFailures.hasCause(e, ConnectException.class)) {
 			return "could not connect";
 		}
 		return rootMessage(e);
-	}
-
-	private boolean hasCause(Throwable e, Class<? extends Throwable> type) {
-		Throwable cause = e;
-		while (cause != null) {
-			if (type.isInstance(cause)) {
-				return true;
-			}
-			cause = cause.getCause();
-		}
-		return false;
-	}
-
-	private boolean isTimeout(Throwable e) {
-		if (hasCause(e, HttpTimeoutException.class)) {
-			return true;
-		}
-		return hasCause(e, SocketTimeoutException.class);
 	}
 
 	/** The innermost cause says what really happened, e.g. "Connection refused" or "request timed out". */

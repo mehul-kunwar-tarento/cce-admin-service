@@ -1,7 +1,7 @@
 package org.openphc.cce.admin.client;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
-import static com.github.tomakehurst.wiremock.client.WireMock.absent;
+import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
@@ -15,10 +15,12 @@ import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.UUID;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.openphc.cce.admin.config.GatewayProperties;
+import org.openphc.cce.admin.config.KeycloakProperties;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
@@ -30,12 +32,25 @@ import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 class HttpGatewaySyncClientTest {
 
 	private static final String SYNC_PATH = "/api/permissions/sync-to-keycloak";
+	private static final String TOKEN_PATH = "/realms/cce/protocol/openid-connect/token";
+	private static final String TOKEN = "abc.def.ghi";
 	private static final UUID ROLE_ID = UUID.fromString("7c1e0000-0000-0000-0000-000000000001");
 
 	// A fresh fake gateway on a free port; its stubs and recorded requests are cleared before each test
 	@RegisterExtension
 	static WireMockExtension gateway = WireMockExtension.newInstance().options(wireMockConfig().dynamicPort())
 			.build();
+
+	// A fake Keycloak that hands out this service's token, also cleared before each test
+	@RegisterExtension
+	static WireMockExtension keycloak = WireMockExtension.newInstance().options(wireMockConfig().dynamicPort())
+			.build();
+
+	@BeforeEach
+	void keycloakGivesAToken() {
+		keycloak.stubFor(post(TOKEN_PATH).willReturn(aResponse().withStatus(200)
+				.withHeader("Content-Type", "application/json").withBody("{\"access_token\":\"" + TOKEN + "\"}")));
+	}
 
 	// ---- success ----
 
@@ -87,12 +102,46 @@ class HttpGatewaySyncClientTest {
 		assertThatThrownBy(() -> client().sync(ROLE_ID)).hasMessage("Gateway sync error: Keycloak is down.");
 	}
 
+	// ---- the gateway's own checks on this endpoint ----
+
 	@Test
-	void notFoundWithoutMessageGivesTheStatus() {
-		gatewayAnswers(404, "");
+	void refusedTokenIsNamed() {
+		gatewayAnswers(401, "{\"error\":\"Unauthorized\",\"status\":401}");
 
 		assertThatThrownBy(() -> client().sync(ROLE_ID)).isInstanceOf(GatewaySyncException.class)
-				.hasMessage("Gateway sync error: HTTP 404.");
+				.hasMessage("Gateway did not accept this service's token (HTTP 401); see the gateway log.");
+	}
+
+	@Test
+	void missingSyncRoleIsNamed() {
+		gatewayAnswers(403, "{\"error\":\"Forbidden\",\"status\":403}");
+
+		assertThatThrownBy(() -> client().sync(ROLE_ID)).isInstanceOf(GatewaySyncException.class)
+				.hasMessage("Gateway refused the sync: this service's account lacks the gateway's sync role (HTTP 403).");
+	}
+
+	@Test
+	void syncSwitchedOffIsNamed() {
+		// Spring's default "not found" body: the endpoint is not there when the gateway's sync is off
+		gatewayAnswers(404, "{\"timestamp\":\"2026-12-21T10:00:00.000+00:00\",\"path\":\"" + SYNC_PATH
+				+ "\",\"status\":404,\"error\":\"Not Found\"}");
+
+		assertThatThrownBy(() -> client().sync(ROLE_ID)).isInstanceOf(GatewaySyncException.class)
+				.hasMessage("Gateway has no sync endpoint (HTTP 404); permission sync may be off on the gateway.");
+	}
+
+	// ---- no token ----
+
+	@Test
+	void noTokenMeansNoGatewayCall() {
+		keycloak.stubFor(post(TOKEN_PATH).willReturn(aResponse().withStatus(401)
+				.withBody("{\"error\":\"unauthorized_client\"}")));
+		gatewayAnswers(200, "{\"success\":true}");
+
+		assertThatThrownBy(() -> client().sync(ROLE_ID)).isInstanceOf(GatewaySyncException.class)
+				.hasMessage("Could not get a token for the gateway from Keycloak: "
+						+ "Keycloak refused this service's client id or secret (HTTP 401).");
+		gateway.verify(0, postRequestedFor(urlEqualTo(SYNC_PATH)));
 	}
 
 	// ---- the gateway never answered ----
@@ -101,7 +150,7 @@ class HttpGatewaySyncClientTest {
 	void unreachableGatewayNamesTheUrl() throws IOException {
 		String url = "http://localhost:" + closedPort();
 		HttpGatewaySyncClient client = new HttpGatewaySyncClient(new GatewayProperties(url), new ObjectMapper(),
-				Duration.ofSeconds(1));
+				tokenClient(), Duration.ofSeconds(1));
 
 		assertThatThrownBy(() -> client.sync(ROLE_ID)).isInstanceOf(GatewaySyncException.class)
 				.hasMessage("Gateway not reachable at " + url + ".");
@@ -127,12 +176,24 @@ class HttpGatewaySyncClientTest {
 	// ---- the request itself ----
 
 	@Test
-	void requestIsAPostWithoutAuthorization() {
+	void requestIsAPostWithTheServiceToken() {
 		gatewayAnswers(200, "{\"success\":true}");
 
 		client().sync(ROLE_ID);
 
-		gateway.verify(1, postRequestedFor(urlEqualTo(SYNC_PATH)).withHeader("Authorization", absent()));
+		gateway.verify(1, postRequestedFor(urlEqualTo(SYNC_PATH)).withHeader("Authorization", equalTo("Bearer " + TOKEN)));
+	}
+
+	@Test
+	void everySyncFetchesAFreshToken() {
+		gatewayAnswers(200, "{\"success\":true}");
+
+		HttpGatewaySyncClient client = client();
+		client.sync(ROLE_ID);
+		client.sync(ROLE_ID);
+
+		keycloak.verify(2, postRequestedFor(urlEqualTo(TOKEN_PATH)));
+		gateway.verify(2, postRequestedFor(urlEqualTo(SYNC_PATH)));
 	}
 
 	@Test
@@ -172,10 +233,15 @@ class HttpGatewaySyncClientTest {
 
 		String closedUrl = "http://localhost:" + closedPort();
 		HttpGatewaySyncClient unreachable = new HttpGatewaySyncClient(new GatewayProperties(closedUrl),
-				new ObjectMapper(), Duration.ofSeconds(1));
+				new ObjectMapper(), tokenClient(), Duration.ofSeconds(1));
 		assertThatThrownBy(() -> unreachable.sync(ROLE_ID)).isInstanceOf(GatewaySyncException.class);
 		assertThat(warningCount(output)).isEqualTo(4);
 		assertThat(output).contains("POST " + closedUrl + SYNC_PATH + " → status=none, body=none, error=could not connect");
+
+		keycloak.stubFor(post(TOKEN_PATH).willReturn(aResponse().withStatus(500)));
+		assertThatThrownBy(() -> client().sync(ROLE_ID)).isInstanceOf(GatewaySyncException.class);
+		assertThat(warningCount(output)).isEqualTo(5);
+		assertThat(output).contains("POST " + syncUrl + " → status=none, body=none, error=no token: HTTP 500");
 	}
 
 	@Test
@@ -189,10 +255,16 @@ class HttpGatewaySyncClientTest {
 
 	// ---- helpers ----
 
-	/** Client pointed at the fake gateway, with a 1s timeout so the timeout tests are quick. */
+	/** Client pointed at the fake gateway and the fake Keycloak, with a 1s timeout so the timeout tests are quick. */
 	private HttpGatewaySyncClient client() {
 		GatewayProperties properties = new GatewayProperties(gateway.getRuntimeInfo().getHttpBaseUrl());
-		return new HttpGatewaySyncClient(properties, new ObjectMapper(), Duration.ofSeconds(1));
+		return new HttpGatewaySyncClient(properties, new ObjectMapper(), tokenClient(), Duration.ofSeconds(1));
+	}
+
+	private ServiceTokenClient tokenClient() {
+		KeycloakProperties properties = new KeycloakProperties(keycloak.getRuntimeInfo().getHttpBaseUrl(), "cce",
+				"cce-admin-service", "test-secret");
+		return new ServiceTokenClient(properties, new ObjectMapper(), Duration.ofSeconds(1));
 	}
 
 	private void gatewayAnswers(int status, String body) {
